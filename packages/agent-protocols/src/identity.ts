@@ -360,7 +360,7 @@ export class ClientNonceManager {
     nowMs: number = unixTimeMillis(),
   ): void {
     if (maxNonce === null || maxNonce === undefined || maxNonce === "") return;
-    if (typeof maxNonce === "string" && !/^[0-9]+$/.test(maxNonce)) {
+    if (typeof maxNonce === "string" && !/^[ \t]*[0-9]+[ \t]*$/.test(maxNonce)) {
       throw protocolError("invalid_nonce", "invalid max nonce header");
     }
     const parsed = typeof maxNonce === "string" ? Number(maxNonce) : maxNonce;

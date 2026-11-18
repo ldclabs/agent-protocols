@@ -112,6 +112,16 @@ def test_discovery_rejects_cross_origin_and_query_fragment_endpoints():
         assert len(session.calls) == 1
 
 
+def test_discovered_query_normalizes_unicode_host_with_ascii_labels():
+    service = 'https://knowledge_api.xn--fsqu00a.example'
+    endpoint = 'https://knowledge_api.例子.example/custom/query'
+    document = {'protocol': 'agent-knowledge/1.0', 'service': service, 'endpoints': {'query': endpoint}}
+    page = {'service': service, 'checkpoint': 0, 'as_of': NOW, 'result': []}
+    session = Session(Response(document), Response(page, url=service + '/custom/query'))
+    assert KnowledgeClient.discover(service, session).query() == page
+    assert session.calls[1][1] == endpoint
+
+
 @pytest.mark.parametrize('text', ['{"result":[],"result":[]}', '{"result":[],"number":9007199254740992}', '{"result":[],"x":NaN}'])
 def test_http_parses_strict_json_before_response_validation(text):
     with pytest.raises(AgentProtocolError) as exc:

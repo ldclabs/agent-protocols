@@ -888,6 +888,7 @@ impl ClientNonceManager {
     }
 
     pub fn observe_max_nonce_header(&mut self, value: &str, now_ms: i64) -> Result<()> {
+        let value = value.trim_matches([' ', '\t']);
         if !value.bytes().all(|b| b.is_ascii_digit()) {
             return Err(SdkError::InvalidNonce(
                 "invalid max nonce header".to_owned(),

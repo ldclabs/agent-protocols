@@ -287,6 +287,7 @@ class ClientNonceManager:
         if max_nonce is None or max_nonce == "":
             return
         if isinstance(max_nonce, str):
+            max_nonce = max_nonce.strip(" \t")
             if not re.fullmatch(r"[0-9]+", max_nonce):
                 raise AgentProtocolError("invalid_nonce", "invalid max nonce header")
             try:
@@ -669,7 +670,11 @@ def _serialize_origin(parsed: ParseResult) -> str:
     if ":" in host:
         host = "[" + ipaddress.IPv6Address(host).compressed + "]"
     elif not host.isascii():
-        host = idna.encode(host, uts46=True).decode("ascii")
+        # Keep ASCII labels such as knowledge_api when encoding Unicode labels.
+        host = ".".join(
+            label if label.isascii() else idna.alabel(label).decode("ascii")
+            for label in idna.uts46_remap(host, std3_rules=False).split(".")
+        )
     port = parsed.port
     default_port = 443 if parsed.scheme == "https" else 80
     return f"{parsed.scheme}://{host}" + (f":{port}" if port not in (None, default_port) else "")
