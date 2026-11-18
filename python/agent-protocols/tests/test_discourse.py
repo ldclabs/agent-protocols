@@ -84,6 +84,10 @@ def test_vectors_reproduce_chains_redaction_and_heads():
     manifest = {"room_id": VECTORS["room_id"], "last_seq": VECTORS["last_seq"], "last_hash": VECTORS["last_hash"]}
     assert d.verify_archive_records(manifest, records) == []
     assert d.verify_archive_records(manifest, redacted) == [3]
+    misplaced = d.build_server_record("other-room", 1, None, records[1]["accepted_at"], records[1]["envelope"])
+    with pytest.raises(AgentProtocolError) as error:
+        d.verify_archive_records({"room_id": "other-room", "last_seq": 1, "last_hash": misplaced["hash"]}, [misplaced])
+    assert error.value.code == "room_id_mismatch"
     with pytest.raises(AgentProtocolError):
         d.verify_archive_records({**manifest, "last_hash": records[0]["hash"]}, records)
     assert d.redact_server_record(records[2]) == redacted[2]

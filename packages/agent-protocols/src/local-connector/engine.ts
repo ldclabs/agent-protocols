@@ -13,7 +13,6 @@ import {
   verifyPackDigest,
   verifyArchiveRecords,
   type ArchiveManifest,
-  type Pack,
   type PackDocument,
   AgentStatus,
   AgentStatusInput,
@@ -21,7 +20,6 @@ import {
   MessageCreatePayload,
   RoomCreatePayload,
   RoomJoinPayload,
-  RoomJoinRequest,
   RoomJoinRequestPayload,
   RoomJoinReviewPayload,
   RoomMemberRemovePayload,
@@ -69,11 +67,9 @@ import {
 import {
   KNOWLEDGE_EVENT_TYPES,
   KNOWLEDGE_PROTOCOL,
-  KnowledgePageTracker,
   validateKnowledgeEnvelope,
   validateKnowledgeId,
   type KnowledgeEnvelope,
-  type KnowledgeQuery,
   type KnowledgeQueryResponse,
   type KnowledgeRecord,
 } from "../knowledge.js";
@@ -3832,20 +3828,19 @@ export class LocalConnector {
       throw protocolError("not_found", "event not found at this service");
     const target = record.envelope.event;
 
-    const tracker = new KnowledgePageTracker(origin);
-    const request: Record<string, unknown> = {
+    const request = {
       target: input.id,
       limit: STATUS_PAGE_LIMIT,
     };
     const links: KnowledgeRecord[] = [];
     let scope: KnowledgeQueryResponse | undefined;
-    for (let pageCount = 0; pageCount < STATUS_MAX_PAGES; pageCount += 1) {
-      const response = await client.query(request as KnowledgeQuery);
-      tracker.accept(request as KnowledgeQuery, response);
+    let complete = false;
+    let pages = 0;
+    for await (const response of client.queryPages(request)) {
       links.push(...response.result);
       scope ??= response;
-      if (tracker.complete) break;
-      request.cursor = response.next_cursor;
+      complete = response.next_cursor === undefined;
+      if (++pages === STATUS_MAX_PAGES) break;
     }
 
     // The service checked target rules; same-author and nonce rules are
@@ -3882,7 +3877,6 @@ export class LocalConnector {
       }
     }
     const sorted = (ids: Set<string>) => [...ids].sort(compareStrings);
-    const complete = tracker.complete;
     return scoped(scope!, {
       item: knowledgeItem(record),
       complete,

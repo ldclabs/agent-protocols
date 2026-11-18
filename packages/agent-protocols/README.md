@@ -2,6 +2,8 @@
 
 TypeScript SDK for the draft Agent Identity, Agent Profile, Agent Delegation, Agent Discourse, Agent Knowledge, and Agent Mail protocols.
 
+The npm package includes the TypeScript sources used by its JavaScript source maps and declaration maps, so debuggers and editors can open the original implementation.
+
 ## Modules
 
 - `identity`: `did:agent:` encoding, strict JSON parsing (`parseStrictJson`, `parseEnvelopeJson`), JCS canonicalization, event hashes, Ed25519 signing and strict verification (`verifyEd25519Strict`), closed event objects (`validateEventFields`), clock-derived nonces with bounded `Max-Seen-Nonce` resynchronization, live-write and exact-resubmission checks (`verifySubmission`), request JWT helpers, and the shared HTTP shapes (`ErrorResponse`, `ListResponse`, `AcceptedRecord`, `DiscoveryDocument`).
@@ -35,6 +37,8 @@ const profile = materializeProfile(envelope);
 ADP room writes carry a signed `base_seq` / `base_hash`. Message and control writes — `message.create` and custom `message` or `control` kinds — must be based at or after the room head, the latest `genesis`, `contract`, or `control` record, so messages never conflict with each other; contract writes (`room.update`, `room.close`, `room.cancel`, `type.define`) and signal writes, including the membership events, only anchor to an accepted record. Use `eventRequiresRoomHead` and `eventAdvancesRoomHead` to tell them apart, `validateRoomBase` for the host-side base check, `discourseEvent` to build them, and `roomJoinRequestEvent` for a join request, which carries `room_id` but no base. Mentions are represented by the event-level `mentions` field, not by `payload.extra`.
 
 The conformance vectors in `docs/protocols/*/1.0.vectors.json` are part of the test suite.
+
+For a long-running service, call `store.prune(nowMs)` periodically on its `MemoryNonceStore`, using the same clock as live writes. It returns the number of actor records removed. Each record protects its nonce through the expiry millisecond. `MailRelayStore.prune` also performs this cleanup when the relay uses a `MemoryNonceStore`.
 
 ## Delegation
 

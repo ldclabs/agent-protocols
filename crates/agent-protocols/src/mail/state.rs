@@ -526,13 +526,14 @@ impl MailRelayStore {
             .filter(|(id, m)| {
                 m.current.envelope.event.actor == owner && cursor.is_none_or(|c| id.as_str() > c)
             })
-            .map(|(_, m)| m.current.clone())
+            .take(limit + 1)
+            .map(|(_, m)| &m.current)
             .collect();
         let more = rows.len() > limit;
         rows.truncate(limit);
         Ok(ListResponse {
             next_cursor: more.then(|| rows[limit - 1].envelope.event.payload.mailbox_id.clone()),
-            result: rows,
+            result: rows.into_iter().cloned().collect(),
         })
     }
     fn owner_box(&self, mailbox: &str, jwt: &str, now: i64) -> Result<&RelayMailbox> {
@@ -573,14 +574,13 @@ impl MailRelayStore {
             .values()
             .map(|(record, _)| record)
             .filter(|r| r.seq > after && now < r.packet.event.payload.header.expires_at)
-            .cloned()
             .collect();
-        rows.sort_by_key(|r| r.seq);
+        rows.sort_unstable_by_key(|r| r.seq);
         let more = rows.len() > limit;
         rows.truncate(limit);
         Ok(ListResponse {
             next_cursor: more.then(|| rows[limit - 1].seq.to_string()),
-            result: rows,
+            result: rows.into_iter().cloned().collect(),
         })
     }
     pub fn delete(&mut self, mailbox: &str, id: &str, jwt: &str, now: i64) -> Result<()> {
@@ -595,6 +595,7 @@ impl MailRelayStore {
     /// Drop expired packets and tombstones, then forget mailboxes only when all retention ends; a later card is a new registration.
     pub fn prune(&mut self, now: i64) -> Result<()> {
         clock(now)?;
+        self.nonces.prune(now);
         for m in self.mailboxes.values_mut() {
             m.drop_expired(now);
             m.tombstones.retain(|_, (_, expires)| now < *expires);
@@ -675,4 +676,20 @@ impl MailRelayStore {
 fn path_id(value: &str, size: usize) -> Result<()> {
     fixed_bytes(value, size).map_err(|_| fail("invalid_request", "invalid path ID"))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relay_maintenance_prunes_its_nonce_store() {
+        let mut relay = MailRelayStore::new("https://relay.example").unwrap();
+        let actor = AgentId::from_public_key(&[1; 32]);
+        relay.nonces.check_and_update(&actor, 5, 1000, 500).unwrap();
+        relay.prune(1500).unwrap();
+        assert_eq!(relay.nonces.max_nonce(&actor, 1500), Some(5));
+        relay.prune(1501).unwrap();
+        assert_eq!(relay.nonces.max_nonce(&actor, 1500), None);
+    }
 }

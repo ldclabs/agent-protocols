@@ -8,7 +8,7 @@ import requests
 
 from agent_protocols import discourse as d
 from agent_protocols.delegation import verify_delegation_credential
-from agent_protocols.identity import MemoryNonceStore, verify_submission
+from agent_protocols.identity import MemoryNonceStore, event_hash_bytes, verify_live_envelope, verify_submission
 from agent_protocols.profile import ProfileCache, validate_profile_update
 from agent_protocols.http_client import ProfileClient
 from agent_protocols.errors import AgentProtocolError
@@ -33,6 +33,19 @@ class RawSession:
         response = requests.Response(); response.status_code = 200
         response._content = next(self.bodies)
         return response
+
+
+def test_event_clock_and_nonce_types_and_custom_ttl():
+    case = I['replay_boundary']
+    event = case['envelope']['event']
+    for field, value, code in [('created_at', -1, 'invalid_event'), ('created_at', True, 'invalid_event'),
+                               ('created_at', 2**53, 'invalid_event'), ('nonce', True, 'invalid_nonce')]:
+        with pytest.raises(AgentProtocolError) as error:
+            event_hash_bytes({**event, field: value})
+        assert error.value.code == code
+    store = MemoryNonceStore()
+    verify_live_envelope(case['envelope'], store, now_ms=case['accepted_at'], window_ms=case['window_ms'], nonce_ttl_ms=1)
+    assert store.max_nonce(event['actor'], case['accepted_at'] + 2 * case['window_ms']) == event['nonce']
 
 
 @pytest.mark.parametrize('case', I['http_json'], ids=lambda c:c['name'])

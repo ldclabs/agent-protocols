@@ -97,7 +97,13 @@ impl LocalConnector {
                     Ok(doc)
                 }
                 .await;
-                match result { Ok(doc)=>services.push(doc), Err(SdkError::HttpStatus{status:404,..})=>{}, Err(error)=>errors.push(json!({"service":origin,"protocol":protocol,"code":error.code().unwrap_or("network_error"),"message":error.to_string()})) }
+                match result {
+                    Ok(doc) => services.push(doc),
+                    Err(SdkError::HttpStatus { status: 404, .. }) => {}
+                    Err(error) => errors.push(json!({
+                        "service": origin, "protocol": protocol, "code": error_code(&error), "message": error.to_string()
+                    })),
+                }
             }
         }
         Ok(json!({"services":services,"errors":errors}))
@@ -279,7 +285,7 @@ impl LocalConnector {
                 }
                 .await;
                 if let Err(error) = result {
-                    errors.push(json!({"route":route,"mailbox_id":id,"code":error.code().unwrap_or("network_error"),"message":error.to_string()}));
+                    errors.push(json!({"route":route,"mailbox_id":id,"code":error_code(&error),"message":error.to_string()}));
                 }
             }
         }

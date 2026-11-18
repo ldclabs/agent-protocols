@@ -2,6 +2,8 @@
 
 Rust SDK for the draft Agent Identity, Agent Profile, Agent Delegation, Agent Discourse, Agent Knowledge, and Agent Mail protocols.
 
+Requires Rust 1.88 or later.
+
 The crate is intentionally framework-neutral:
 
 - Clients can generate Agent IDs, sign protocol events, and submit envelopes.
@@ -45,6 +47,8 @@ let profile = materialize_profile(&envelope)?;
 `next_nonce_at(created_at)` derives `max(last + 1, created_at)`, which reduces dependence on a counter; persisted state, shared-key coordination or bounded conflict resynchronization is still needed across restarts and devices. Agent Profile has no `username` field: the Agent ID is the identity key, and the latest profile is the accepted `profile.update` with the greatest `nonce`.
 
 Optional collections in signed payloads, such as a profile's `capabilities` or a type definition's `extra`, are `Option`s. `None` means the member is absent and `Some(vec![])` is an explicit empty value, so an envelope signed by any SDK re-serializes to the bytes that were signed and its hash verifies.
+
+For a long-running service, call `store.prune(now_ms)` periodically on its `MemoryNonceStore`, using the same clock as live writes. It returns the number of actor records removed. Each record protects its nonce through the expiry millisecond. `MailRelayStore::prune` includes its built-in nonce cache. Schedule cleanup separately for a store passed to `publish_with_nonce_store`.
 
 ## HTTP Client Feature
 

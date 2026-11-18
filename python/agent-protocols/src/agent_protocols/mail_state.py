@@ -11,6 +11,7 @@ from __future__ import annotations
 import copy
 import re
 import threading
+from itertools import islice
 from typing import Any
 
 from .errors import AgentProtocolError
@@ -353,8 +354,9 @@ class MailRelayStore:
             _require(cursor is None or (isinstance(cursor, str) and _CURSOR.fullmatch(cursor) is not None
                                         and int(cursor) <= MAX_SAFE_NONCE), 'invalid_request', 'invalid cursor')
             after = 0 if cursor is None else int(cursor)
-            rows = [record for record, _ in box.packets.values()
-                    if record['seq'] > after and now < record['packet']['event']['payload']['header']['expires_at']]
+            matching = (record for record, _ in box.packets.values()
+                        if record['seq'] > after and now < record['packet']['event']['payload']['header']['expires_at'])
+            rows = list(islice(matching, limit + 1))
             page = {'result': copy.deepcopy(rows[:limit])}
             if len(rows) > limit:
                 page['next_cursor'] = str(rows[limit - 1]['seq'])
@@ -373,6 +375,8 @@ class MailRelayStore:
         """Drop expired packets and tombstones, then forget mailboxes only after card and packet/tombstone retention ends."""
         now = _now(now_ms)
         with self._lock:
+            if isinstance(self.nonce_store, MemoryNonceStore):
+                self.nonce_store.prune(now)
             for mailbox_id, box in list(self._boxes.items()):
                 box.drop_expired(now)
                 for pid in [pid for pid, t in box.tombstones.items() if now >= t['expires_at']]:

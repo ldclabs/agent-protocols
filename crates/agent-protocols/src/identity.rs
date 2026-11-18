@@ -435,6 +435,12 @@ where
     P: Serialize,
 {
     validate_nonce(event.nonce)?;
+    if !(0..=MAX_SAFE_NONCE as i64).contains(&event.created_at) {
+        return Err(SdkError::protocol(
+            "invalid_event",
+            "created_at must be a nonnegative safe integer",
+        ));
+    }
     let digest = Sha3_256::digest(canonical_event_bytes(event)?);
     let mut bytes = [0_u8; 32];
     bytes.copy_from_slice(&digest);
@@ -463,9 +469,14 @@ pub fn verify_event_hash<P>(envelope: &Envelope<P>) -> Result<()>
 where
     P: Serialize,
 {
-    let expected = event_hash(&envelope.event)?;
+    checked_event_hash(envelope).map(|_| ())
+}
+
+fn checked_event_hash<P: Serialize>(envelope: &Envelope<P>) -> Result<[u8; 32]> {
+    let digest = event_hash_bytes(&envelope.event)?;
+    let expected = URL_SAFE_NO_PAD.encode(digest);
     if expected == envelope.hash {
-        Ok(())
+        Ok(digest)
     } else {
         Err(SdkError::InvalidEventHash {
             expected,
@@ -727,8 +738,12 @@ pub fn verify_envelope<P>(envelope: &Envelope<P>) -> Result<()>
 where
     P: Serialize,
 {
-    verify_event_hash(envelope)?;
-    verify_signature(envelope)
+    let digest = checked_event_hash(envelope)?;
+    verify_event_hash_signature(
+        &envelope.event.actor.verifying_key()?,
+        &digest,
+        &envelope.signature,
+    )
 }
 
 pub fn verify_timestamp(created_at: i64, now_ms: i64, window_ms: i64) -> Result<()> {
@@ -765,6 +780,13 @@ pub struct MemoryNonceStore {
 impl MemoryNonceStore {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Remove actor records past their inclusive expiry and return the number removed.
+    pub fn prune(&mut self, now_ms: i64) -> usize {
+        let before = self.records.len();
+        self.records.retain(|_, record| record.expires_at >= now_ms);
+        before - self.records.len()
     }
 }
 
@@ -833,10 +855,7 @@ impl ClientNonceManager {
     }
 
     pub fn next_nonce(&mut self) -> Result<u64> {
-        let nonce = self.next_nonce;
-        validate_nonce(nonce)?;
-        self.next_nonce += 1;
-        Ok(nonce)
+        self.next_nonce_at(0)
     }
 
     /// Clock-derived nonce, `max(last + 1, created_at)` (Section 6.2): it
@@ -844,10 +863,10 @@ impl ClientNonceManager {
     /// are still needed across restarts, clock rollback, and devices sharing a key.
     pub fn next_nonce_at(&mut self, created_at: i64) -> Result<u64> {
         let clock = u64::try_from(created_at).unwrap_or(0);
-        if clock > self.next_nonce {
-            self.next_nonce = clock;
-        }
-        self.next_nonce()
+        let nonce = self.next_nonce.max(clock);
+        validate_nonce(nonce)?;
+        self.next_nonce = nonce + 1;
+        Ok(nonce)
     }
 
     /// Applies a `Max-Seen-Nonce` value. A proposed next nonce more than [`MAX_NONCE_JUMP`]
@@ -869,6 +888,11 @@ impl ClientNonceManager {
     }
 
     pub fn observe_max_nonce_header(&mut self, value: &str, now_ms: i64) -> Result<()> {
+        if !value.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(SdkError::InvalidNonce(
+                "invalid max nonce header".to_owned(),
+            ));
+        }
         let max_nonce = value
             .parse::<u64>()
             .map_err(|_| SdkError::InvalidNonce("invalid max nonce header".to_owned()))?;
@@ -930,13 +954,7 @@ where
     if is_accepted(&envelope.hash) {
         return Ok(SubmissionResult::Resubmission);
     }
-    verify_timestamp(envelope.event.created_at, options.now_ms, options.window_ms)?;
-    let max_nonce = nonce_store.check_and_update(
-        &envelope.event.actor,
-        envelope.event.nonce,
-        options.now_ms,
-        options.nonce_ttl_ms,
-    )?;
+    let max_nonce = record_live_nonce(&envelope.event, options, nonce_store)?;
     Ok(SubmissionResult::Accepted { max_nonce })
 }
 
@@ -950,12 +968,25 @@ where
     S: NonceStore,
 {
     verify_envelope(envelope)?;
-    verify_timestamp(envelope.event.created_at, options.now_ms, options.window_ms)?;
+    record_live_nonce(&envelope.event, options, nonce_store)
+}
+
+fn record_live_nonce<P, S: NonceStore>(
+    event: &Event<P>,
+    options: &LiveWriteOptions,
+    nonce_store: &mut S,
+) -> Result<u64> {
+    verify_timestamp(event.created_at, options.now_ms, options.window_ms)?;
+    if options.nonce_ttl_ms < 0 {
+        return Err(SdkError::InvalidNonce("invalid nonce cache ttl".into()));
+    }
     nonce_store.check_and_update(
-        &envelope.event.actor,
-        envelope.event.nonce,
+        &event.actor,
+        event.nonce,
         options.now_ms,
-        options.nonce_ttl_ms,
+        options
+            .nonce_ttl_ms
+            .max(options.window_ms.saturating_mul(2)),
     )
 }
 
@@ -1468,7 +1499,7 @@ mod tests {
             Err(SdkError::InvalidPublicKeyLength(31))
         ));
         assert!(short.verifying_key().is_err());
-        assert!(format!("{}%", AGENT_ID_PREFIX).parse::<AgentId>().is_err());
+        assert!(format!("{AGENT_ID_PREFIX}%").parse::<AgentId>().is_err());
     }
 
     #[test]
@@ -1617,6 +1648,18 @@ mod tests {
         // a fresh actor has no record at all
         let stranger = AgentSigner::from_seed([27; 32]).agent_id();
         assert_eq!(store.max_nonce(&stranger, 1500), None);
+
+        store.check_and_update(&stranger, 7, 1000, 500).unwrap();
+        assert_eq!(store.prune(1500), 0);
+        assert_eq!(store.prune(2100), 1);
+        assert_eq!(store.max_nonce(&stranger, 1500), None);
+        assert!(matches!(
+            store.check_and_update(&actor, 5, 2100, 1000),
+            Err(SdkError::NonceNotGreater { max_nonce: 5 })
+        ));
+        assert_eq!(store.prune(2101), 1);
+        assert_eq!(store.prune(2101), 0);
+        assert_eq!(store.check_and_update(&actor, 1, 2101, 1000).unwrap(), 1);
     }
 
     #[test]

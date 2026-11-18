@@ -1,7 +1,7 @@
 """Regenerate additive Identity/Profile/Delegation/Discourse boundary fixtures.
 
-Only fixed, already published test seeds are used. Existing fixtures are kept;
-this generator owns the named boundary sections and Max-Seen-Nonce edge cases.
+Only fixed, already published test seeds are used. The generator also derives
+the expected Profile document from the signed history and sets the nonce bounds.
 """
 import copy
 import json
@@ -63,6 +63,10 @@ def generate():
     save(path, identity)
 
     path, profiles = load('agent-profile')
+    latest = max(profiles['history']['envelopes'], key=lambda e: e['event']['nonce'])
+    profiles['history']['latest'] = {
+        **latest['event']['payload'], 'updated_at': latest['event']['created_at'], 'event_id': latest['hash'],
+    }
     old, new, conflict = profile('Old', 100), profile('New', 101, NOW - 1), profile('Conflict', 101)
     profiles['latest_pins'] = {'owner': OWNER.agent_id(), 'updates': {'old': old, 'new': new, 'conflict': conflict},
                               'steps': [{'update': key, 'error': error} for key, error in

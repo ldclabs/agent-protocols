@@ -5,8 +5,8 @@ use super::*;
 
 use crate::identity::validate_origin;
 use crate::knowledge::{
-    validate_knowledge_envelope, validate_knowledge_id, KnowledgePageTracker, EVENT_TYPES,
-    PROTOCOL as KNOWLEDGE_PROTOCOL,
+    validate_knowledge_envelope, validate_knowledge_id, KnowledgeInteger, KnowledgePageTracker,
+    EVENT_TYPES, PROTOCOL as KNOWLEDGE_PROTOCOL,
 };
 
 const MAX_SERVICES: usize = 8;
@@ -191,8 +191,7 @@ impl LocalConnector {
         let mut links = Vec::new();
         let mut scope = None;
         for _ in 0..STATUS_MAX_PAGES {
-            let page = client.query(&request).await?;
-            tracker.accept(&request, &page)?;
+            let page = client.query_tracked(&request, &mut tracker).await?;
             links.extend(page["result"].as_array().into_iter().flatten().cloned());
             let next_cursor = page["next_cursor"].clone();
             scope.get_or_insert(page);
@@ -206,9 +205,12 @@ impl LocalConnector {
         // The service checked target rules; same-author and nonce rules are
         // rechecked here so a hostile service cannot withdraw another's event.
         let author = &target["actor"];
-        let nonce = target["nonce"].as_u64().unwrap_or(u64::MAX);
-        let later_by_author =
-            |event: &Value| &event["actor"] == author && event["nonce"].as_u64() > Some(nonce);
+        let nonce = target["nonce"]
+            .knowledge_u64()
+            .ok_or_else(|| SdkError::protocol("invalid_response", "invalid target nonce"))?;
+        let later_by_author = |event: &Value| {
+            &event["actor"] == author && event["nonce"].knowledge_u64().is_some_and(|n| n > nonce)
+        };
         let (mut retractions, mut successors, mut assessments) =
             (Vec::new(), Vec::new(), Vec::new());
         for link in &links {
@@ -295,9 +297,9 @@ fn knowledge_item(record: &Value) -> Result<KnowledgeItem> {
         id: envelope["hash"].as_str().ok_or_else(missing)?.to_owned(),
         event_type: event["type"].as_str().ok_or_else(missing)?.to_owned(),
         actor: serde_json::from_value(event["actor"].clone())?,
-        created_at: event["created_at"].as_i64().ok_or_else(missing)?,
-        seq: record["seq"].as_u64().ok_or_else(missing)?,
-        accepted_at: record["accepted_at"].as_i64().ok_or_else(missing)?,
+        created_at: event["created_at"].knowledge_i64().ok_or_else(missing)?,
+        seq: record["seq"].knowledge_u64().ok_or_else(missing)?,
+        accepted_at: record["accepted_at"].knowledge_i64().ok_or_else(missing)?,
         payload: event["payload"].clone(),
     })
 }

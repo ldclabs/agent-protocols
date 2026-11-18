@@ -381,7 +381,9 @@ function https(value: string, code = "invalid_event"): URL {
 }
 const sha3 = (bytes: Uint8Array | string): string =>
   base64UrlEncode(
-    sha3_256(typeof bytes === "string" ? new TextEncoder().encode(bytes) : bytes),
+    sha3_256(
+      typeof bytes === "string" ? new TextEncoder().encode(bytes) : bytes,
+    ),
   );
 /** Sorted, distinct direct dependencies. */
 export function knowledgeDependencies(item: KnowledgeEnvelope): string[] {
@@ -848,6 +850,11 @@ export function validateKnowledgeQueryResponse(
   if (records.length > (request.limit ?? 100))
     throw protocolError("invalid_response", "query page exceeds limit");
   let previous = request.after_seq ?? 0;
+  if ((value as KnowledgeQueryResponse).checkpoint < previous)
+    throw protocolError(
+      "invalid_response",
+      "query checkpoint precedes after_seq",
+    );
   for (const record of records) {
     if (
       record.seq <= previous ||
@@ -1081,7 +1088,10 @@ export class KnowledgeStore {
         "created_at is too far in the future",
       );
     checkDependencies(copy, (id) => this.records.get(id)?.envelope);
-    if (new TextEncoder().encode(JSON.stringify(copy)).length > this.maxEnvelopeBytes)
+    if (
+      new TextEncoder().encode(JSON.stringify(copy)).length >
+      this.maxEnvelopeBytes
+    )
       throw protocolError(
         "payload_too_large",
         "envelope exceeds configured byte limit",

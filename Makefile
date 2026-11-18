@@ -1,4 +1,3 @@
-BUILD_ENV := rust
 PYTHON ?= $(if $(wildcard .venv/bin/python),$(CURDIR)/.venv/bin/python,python3)
 
 .PHONY: lint fix test test-mail-interop mail-vectors version

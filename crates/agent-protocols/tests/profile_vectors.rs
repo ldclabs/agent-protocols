@@ -44,9 +44,7 @@ fn history_materializes_the_greatest_nonce() {
     }
     let latest = latest_profile_update(&envelopes).unwrap();
     let document = serde_json::to_value(materialize_profile(latest).unwrap()).unwrap();
-    for (field, expected) in vectors["history"]["latest"].as_object().unwrap() {
-        assert_eq!(&document[field], expected, "{field}");
-    }
+    assert_eq!(document, vectors["history"]["latest"]);
 }
 
 #[test]

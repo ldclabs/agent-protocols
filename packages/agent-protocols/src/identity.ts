@@ -314,6 +314,15 @@ export class MemoryNonceStore implements NonceStore {
     const record = this.records.get(actor);
     return record && record.expiresAt >= nowMs ? record.maxNonce : undefined;
   }
+
+  /** Remove actor records past their inclusive expiry and return the number removed. */
+  prune(nowMs: number): number {
+    const before = this.records.size;
+    for (const [actor, record] of this.records) {
+      if (record.expiresAt < nowMs) this.records.delete(actor);
+    }
+    return before - this.records.size;
+  }
 }
 
 /**
@@ -351,6 +360,9 @@ export class ClientNonceManager {
     nowMs: number = unixTimeMillis(),
   ): void {
     if (maxNonce === null || maxNonce === undefined || maxNonce === "") return;
+    if (typeof maxNonce === "string" && !/^[0-9]+$/.test(maxNonce)) {
+      throw protocolError("invalid_nonce", "invalid max nonce header");
+    }
     const parsed = typeof maxNonce === "string" ? Number(maxNonce) : maxNonce;
     validateNonce(parsed);
     if (parsed + 1 > Math.max(this.nextNonceValue, nowMs) + MAX_NONCE_JUMP || parsed >= Number.MAX_SAFE_INTEGER) {
@@ -605,6 +617,9 @@ export function eventHash(event: Event<unknown>): string {
 
 export function eventHashBytes(event: Event<unknown>): Uint8Array {
   validateNonce(event.nonce);
+  if (!Number.isSafeInteger(event.created_at) || event.created_at < 0) {
+    throw protocolError("invalid_event", "created_at must be a nonnegative safe integer");
+  }
   return sha3_256(canonicalEventBytes(event));
 }
 
@@ -638,13 +653,19 @@ export function signEventHash(
 }
 
 export function verifyEventHash(envelope: Envelope<unknown>): void {
-  const expected = eventHash(envelope.event);
+  checkedEventHash(envelope);
+}
+
+function checkedEventHash(envelope: Envelope<unknown>): Uint8Array {
+  const digest = eventHashBytes(envelope.event);
+  const expected = base64UrlEncode(digest);
   if (expected !== envelope.hash) {
     throw protocolError(
       "invalid_event_hash",
       `invalid event hash: expected ${expected}, got ${envelope.hash}`,
     );
   }
+  return digest;
 }
 
 export function verifySignature(envelope: Envelope<unknown>): void {
@@ -727,8 +748,8 @@ export function verifyEd25519Strict(
 }
 
 export function verifyEnvelope(envelope: Envelope<unknown>): void {
-  verifyEventHash(envelope);
-  verifySignature(envelope);
+  const digest = checkedEventHash(envelope);
+  verifyEventHashSignature(publicKeyBytes(envelope.event.actor), digest, envelope.signature);
 }
 
 /**
@@ -931,18 +952,7 @@ export function verifySubmission(
 ): SubmissionResult {
   verifyEnvelope(envelope);
   if (options.isAccepted?.(envelope.hash)) return { kind: "resubmission" };
-  const nowMs = options.nowMs ?? unixTimeMillis();
-  verifyTimestamp(
-    envelope.event.created_at,
-    nowMs,
-    options.windowMs ?? DEFAULT_LIVE_WRITE_WINDOW_MS,
-  );
-  const maxNonce = nonceStore.checkAndUpdate(
-    envelope.event.actor,
-    envelope.event.nonce,
-    nowMs,
-    options.nonceTtlMs ?? DEFAULT_NONCE_TTL_MS,
-  );
+  const maxNonce = recordLiveNonce(envelope, nonceStore, options);
   return { kind: "accepted", maxNonce };
 }
 
@@ -951,18 +961,27 @@ export function verifyLiveEnvelope(
   nonceStore: NonceStore,
   options: LiveWriteOptions = {},
 ): number {
-  const nowMs = options.nowMs ?? unixTimeMillis();
   verifyEnvelope(envelope);
-  verifyTimestamp(
-    envelope.event.created_at,
-    nowMs,
-    options.windowMs ?? DEFAULT_LIVE_WRITE_WINDOW_MS,
-  );
+  return recordLiveNonce(envelope, nonceStore, options);
+}
+
+function recordLiveNonce(
+  envelope: Envelope<unknown>,
+  nonceStore: NonceStore,
+  options: LiveWriteOptions,
+): number {
+  const nowMs = options.nowMs ?? unixTimeMillis();
+  const windowMs = options.windowMs ?? DEFAULT_LIVE_WRITE_WINDOW_MS;
+  verifyTimestamp(envelope.event.created_at, nowMs, windowMs);
+  const ttlMs = options.nonceTtlMs ?? DEFAULT_NONCE_TTL_MS;
+  if (!Number.isSafeInteger(ttlMs) || ttlMs < 0) {
+    throw protocolError("invalid_nonce", "invalid nonce cache ttl");
+  }
   return nonceStore.checkAndUpdate(
     envelope.event.actor,
     envelope.event.nonce,
     nowMs,
-    options.nonceTtlMs ?? DEFAULT_NONCE_TTL_MS,
+    Math.max(ttlMs, 2 * windowMs),
   );
 }
 

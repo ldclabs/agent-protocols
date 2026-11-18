@@ -1254,7 +1254,7 @@ export function validateRoomCreatePayload(payload: RoomCreatePayload): void {
       "room.create host must be an HTTPS origin",
     );
   }
-  if (isBlank(payload.topic)) {
+  if (typeof payload.topic !== "string" || isBlank(payload.topic)) {
     throw protocolError("invalid_event", "room topic must not be empty");
   }
   if (payload.start_time >= payload.end_time) {
@@ -1405,7 +1405,10 @@ export function validateRoomUpdatePayload(payload: RoomUpdatePayload): void {
       );
     }
   }
-  if (payload.topic !== undefined && isBlank(payload.topic)) {
+  if (
+    payload.topic !== undefined &&
+    (typeof payload.topic !== "string" || isBlank(payload.topic))
+  ) {
     throw protocolError("invalid_event", "room topic must not be empty");
   }
   if (
@@ -1753,7 +1756,7 @@ export function verifyServerRecordChain(records: ArchiveRecord[]): void {
  * Archive verification steps 1–3 (Section 18): a gap-free chain from seq 1 to
  * `last_seq` ending in `last_hash`, and a valid signature on every record that
  * is not redacted. Returns the sequence numbers of redacted records, which
- * verifiers must report. State replay (step 4) is the caller's.
+ * verifiers must report. Callers verify packs and replay state in steps 4 and 5.
  */
 export function verifyArchiveRecords(
   manifest: ArchiveManifest,
@@ -1780,7 +1783,10 @@ export function verifyArchiveRecords(
       );
     }
     if (isRedactedRecord(record)) redacted.push(record.seq);
-    else validateDiscourseEnvelope(record.envelope);
+    else {
+      verifyEnvelope(record.envelope);
+      validateRoomPath(record.envelope, record.room_id);
+    }
   }
   return redacted;
 }

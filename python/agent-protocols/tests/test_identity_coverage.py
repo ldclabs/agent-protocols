@@ -129,6 +129,18 @@ class TimeAndNonceTests(unittest.TestCase):
         self.assertIsNone(store.max_nonce(actor, 5000))
         self.assertIsNone(store.max_nonce("did:agent:none", 1500))
 
+        other = AgentSigner.from_seed(bytes([26]) * 32).agent_id()
+        store.check_and_update(other, 7, 1000, 500)
+        self.assertEqual(store.prune(1500), 0)
+        self.assertEqual(store.prune(2100), 1)
+        self.assertIsNone(store.max_nonce(other, 1500))
+        with self.assertRaises(AgentProtocolError) as error:
+            store.check_and_update(actor, 5, 2100, 1000)
+        self.assertEqual(error.exception.code, "nonce_not_greater")
+        self.assertEqual(store.prune(2101), 1)
+        self.assertEqual(store.prune(2101), 0)
+        self.assertEqual(store.check_and_update(actor, 1, 2101, 1000), 1)
+
     def test_client_nonce_manager_observe(self):
         manager = ClientNonceManager(5)
         self.assertEqual(manager.peek(), 5)

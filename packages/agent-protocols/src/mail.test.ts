@@ -469,6 +469,10 @@ test("Mail relay publication is atomic, nonce-aware and idempotent", () => {
     codeOf(() => s.card("bad")),
     "invalid_request",
   );
+  s.prune(now + 600000);
+  assert.equal(ns.maxNonce(owner, now + 600000), 700);
+  s.prune(now + 600001);
+  assert.equal(ns.maxNonce(owner, now), undefined);
 });
 test("Mail relay quotas, tombstones, owner authorization and pruning", () => {
   const s = new m.MailRelayStore(service, { clock: () => now, maxPackets: 1 });

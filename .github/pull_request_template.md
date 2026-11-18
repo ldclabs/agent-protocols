@@ -5,7 +5,10 @@
 
 - [ ] Agent Identity Protocol
 - [ ] Agent Profile Protocol
+- [ ] Agent Delegation Protocol
 - [ ] Agent Discourse Protocol
+- [ ] Agent Knowledge Protocol
+- [ ] Agent Mail Protocol
 - [ ] Repository documentation only
 
 ## Change Type

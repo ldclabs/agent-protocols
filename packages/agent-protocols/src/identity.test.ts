@@ -317,6 +317,16 @@ test("MemoryNonceStore tracks ttl, reuse, and expiry", () => {
   assert.equal(store.maxNonce(actor, 1500), 5);
   assert.equal(store.maxNonce(actor, 5000), undefined);
   assert.equal(store.maxNonce("did:agent:none", 1500), undefined);
+
+  const other = AgentSigner.fromSeed(new Uint8Array(32).fill(49)).agentId();
+  store.checkAndUpdate(other, 7, 1000, 500);
+  assert.equal(store.prune(1500), 0);
+  assert.equal(store.prune(2100), 1);
+  assert.equal(store.maxNonce(other, 1500), undefined);
+  assert.throws(() => store.checkAndUpdate(actor, 5, 2100, 1000), { code: "nonce_not_greater" });
+  assert.equal(store.prune(2101), 1);
+  assert.equal(store.prune(2101), 0);
+  assert.equal(store.checkAndUpdate(actor, 1, 2101, 1000), 1);
 });
 
 test("ClientNonceManager validates seeds and observed values", () => {
@@ -628,7 +638,7 @@ test("identity vectors: Max-Seen-Nonce jumps are bounded", () => {
       apply();
       assert.equal(manager.peek(), vector.next_after, vector.name);
     } else {
-      assert.throws(apply, /jumps too far/, vector.name);
+      assert.throws(apply, { code: "invalid_nonce" }, vector.name);
       assert.equal(manager.peek(), vector.next_nonce, vector.name);
     }
   }

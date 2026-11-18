@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import copy
-import json
 from typing import Any
 from urllib.parse import urlparse
 
@@ -12,7 +11,7 @@ from .identity import AgentId, Envelope, Event, create_event, validate_agent_id,
 PROFILE_PROTOCOL = "agent-profile/1.0"
 PROFILE_UPDATE = "profile.update"
 
-# Registered link relations (Section 4.3); the vocabulary is open, so other
+# Registered link relations (Section 4.1); the vocabulary is open, so other
 # values are valid and clients ignore relations they do not understand.
 LINK_REL_HOMEPAGE = "homepage"
 LINK_REL_DOCUMENTATION = "documentation"
@@ -67,38 +66,41 @@ def validate_profile_payload(payload: Any, actor: AgentId) -> None:
         _require_url(payload["avatar_url"], ("https",), "avatar_url")
     if "extra" in payload and not isinstance(payload["extra"], dict):
         _invalid("extra must be an object")
-    _unique_strings(payload.get("capabilities"), "capabilities")
-    endpoints: set[str] = set()
-    for endpoint in _objects(payload.get("service_endpoints"), "service_endpoints"):
+    _unique_strings(payload.get("capabilities", []), "capabilities")
+    endpoints: set[tuple[str, str]] = set()
+    for endpoint in _objects(payload.get("service_endpoints", []), "service_endpoints"):
         _closed(endpoint, ("type", "url", "protocols"), "service endpoint")
         if not isinstance(endpoint.get("type"), str) or endpoint["type"] == "":
             _invalid("service endpoint type must not be empty")
         _require_url(endpoint.get("url"), ("https",), "service endpoint url")
-        _unique_strings(endpoint.get("protocols"), "service endpoint protocols")
-        key = json.dumps([endpoint["type"], endpoint["url"]])
+        _unique_strings(endpoint.get("protocols", []), "service endpoint protocols")
+        key = (endpoint["type"], endpoint["url"])
         if key in endpoints:
             _invalid("service endpoints must be unique by type and url")
         endpoints.add(key)
-    links: set[str] = set()
-    for link in _objects(payload.get("links"), "links"):
+    links: set[tuple[str, str]] = set()
+    for link in _objects(payload.get("links", []), "links"):
         _closed(link, ("name", "url", "rel"), "link")
         if not all(isinstance(link.get(f), str) and link[f] != "" for f in ("name", "rel")):
             _invalid("link name and rel must not be empty")
         _require_url(link.get("url"), ("http", "https"), "link url")
-        key = json.dumps([link["url"], link["rel"]])
+        key = (link["url"], link["rel"])
         if key in links:
             _invalid("links must be unique by url and rel")
         links.add(key)
-    for hint in _objects(payload.get("delegations"), "delegations"):
+    for hint in _objects(payload.get("delegations", []), "delegations"):
         _closed(hint, ("id", "principal", "relationship", "scopes"), "delegation hint")
         if "id" in hint:
             validate_delegation_id(hint["id"])
         if not isinstance(hint.get("principal"), dict):
             _invalid("delegation hint requires a principal")
         _require_url(hint["principal"].get("id"), ("https",), "delegation principal id")
+        for field in ("type", "name"):
+            if field in hint["principal"] and not isinstance(hint["principal"][field], str):
+                _invalid(f"delegation principal {field} must be a string")
         if "relationship" in hint and not isinstance(hint["relationship"], str):
             _invalid("relationship must be a string")
-        _unique_strings(hint.get("scopes"), "delegation hint scopes")
+        _unique_strings(hint.get("scopes", []), "delegation hint scopes")
 
 
 def _invalid(message: str) -> None:
@@ -106,8 +108,6 @@ def _invalid(message: str) -> None:
 
 
 def _objects(value: Any, field: str) -> list[dict[str, Any]]:
-    if value is None:
-        return []
     if not isinstance(value, list) or not all(isinstance(item, dict) for item in value):
         _invalid(f"{field} must be an array of objects")
     return value
@@ -123,6 +123,8 @@ def _require_url(value: Any, schemes: tuple[str, ...], field: str) -> None:
     try:
         parsed = urlparse(value) if isinstance(value, str) else None
         valid = parsed is not None and parsed.scheme in schemes and bool(parsed.hostname)
+        if valid:
+            _ = parsed.port  # urllib validates port syntax and range on access.
     except ValueError:
         valid = False
     if not valid:
@@ -130,8 +132,6 @@ def _require_url(value: Any, schemes: tuple[str, ...], field: str) -> None:
 
 
 def _unique_strings(value: Any, field: str) -> None:
-    if value is None:
-        return
     if not isinstance(value, list) or any(not isinstance(item, str) or item == "" for item in value):
         _invalid(f"{field} entries must be non-empty strings")
     if len(set(value)) != len(value):
@@ -152,19 +152,8 @@ def validate_profile_succession(envelope: Envelope, latest_nonce: int | None) ->
 
 def materialize_profile(envelope: Envelope) -> AgentProfile:
     validate_profile_update(envelope)
-    payload = envelope["event"]["payload"]
-    payload_id = payload.get("id")
     return {
-        "id": payload_id,
-        "name": payload["name"],
-        "description": payload.get("description"),
-        "avatar_url": payload.get("avatar_url"),
-        "provider": payload.get("provider"),
-        "capabilities": payload.get("capabilities", []),
-        "service_endpoints": payload.get("service_endpoints", []),
-        "links": payload.get("links", []),
-        "delegations": payload.get("delegations", []),
-        "extra": payload.get("extra", {}),
+        **copy.deepcopy(envelope["event"]["payload"]),
         "updated_at": envelope["event"]["created_at"],
         "event_id": envelope["hash"],
     }

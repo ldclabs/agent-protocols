@@ -11,7 +11,6 @@ from __future__ import annotations
 import base64
 import copy
 import hashlib
-import ipaddress
 import json
 import re
 import threading
@@ -25,7 +24,7 @@ from jsonschema import Draft202012Validator, FormatChecker
 
 from .errors import AgentProtocolError
 from .identity import (
-    MAX_SAFE_NONCE, Envelope, Event, create_event, parse_strict_json, unix_ms,
+    MAX_SAFE_NONCE, Envelope, Event, create_event, parse_strict_json, service_origin, unix_ms,
     validate_origin, verify_envelope,
 )
 
@@ -113,15 +112,8 @@ def _https_url(value: Any, code: str = "invalid_event") -> None:
 def _knowledge_origin(url: str) -> str:
     """Normalize an HTTPS URL origin, including IPv6 and internationalized hosts."""
     _https_url(url)
-    parsed = urlsplit(url)
-    try:
-        host = parsed.hostname.encode('idna').decode('ascii')
-        if ':' in host:
-            host = '[' + ipaddress.IPv6Address(host).compressed + ']'
-        origin = 'https://' + host + (':' + str(parsed.port) if parsed.port not in (None, 443) else '')
-        validate_origin(origin)
-    except (UnicodeError, ValueError) as exc:
-        fail('invalid_event', 'invalid URL origin: ' + str(exc))
+    origin = service_origin(url)
+    validate_origin(origin)
     return origin
 
 
@@ -426,6 +418,8 @@ def _response_records(response: Any, definition: str, service: str) -> list[dict
 def validate_knowledge_query_response(response: Any, request: Mapping[str, Any], service: str) -> None:
     records = _response_records(response, 'queryResponse', service)
     previous = request.get('after_seq', 0)
+    if response['checkpoint'] < previous:
+        fail('invalid_response', 'query checkpoint precedes after_seq')
     if len(records) > request.get('limit', 100):
         fail('invalid_response', 'query page exceeds limit')
     for record in records:

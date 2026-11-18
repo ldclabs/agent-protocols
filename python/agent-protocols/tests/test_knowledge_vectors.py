@@ -8,7 +8,14 @@ import copy
 import json
 from pathlib import Path
 
-from agent_protocols.knowledge import *
+from agent_protocols.knowledge import (
+    KNOWLEDGE_SEARCH_MODES, KnowledgePageTracker, KnowledgeStore,
+    knowledge_query_matches, knowledge_text_matches, knowledge_text_terms, materialize_knowledge,
+    parse_knowledge_query, parse_knowledge_read_json, validate_knowledge_batch_response,
+    validate_knowledge_dependencies, validate_knowledge_discovery, validate_knowledge_envelope,
+    validate_knowledge_schema, validate_knowledge_search_request, validate_knowledge_search_response,
+    verify_knowledge_evidence,
+)
 from agent_protocols.identity import AgentSigner, canonical_event_bytes, parse_strict_json, verify_envelope
 from agent_protocols.errors import AgentProtocolError
 

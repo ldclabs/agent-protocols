@@ -34,13 +34,28 @@ def test_history_materializes_the_greatest_nonce():
     for envelope in envelopes:
         validate_profile_update(envelope)
     document = materialize_profile(latest_profile_update(envelopes))
-    for field, expected in VECTORS["history"]["latest"].items():
-        assert document[field] == expected, field
+    assert document == VECTORS["history"]["latest"]
 
 
 def test_explicit_empty_arrays_and_objects_verify_and_materialize_as_signed():
     vector = VECTORS["explicit_empty"]
     validate_profile_update(vector["envelope"])
     document = materialize_profile(vector["envelope"])
-    for field, expected in vector["document"].items():
-        assert document[field] == expected, field
+    assert document == vector["document"]
+
+
+def test_materializes_only_supplied_fields():
+    envelope = VECTORS["latest_pins"]["updates"]["new"]
+    assert materialize_profile(envelope) == {
+        **envelope["event"]["payload"],
+        "updated_at": envelope["event"]["created_at"],
+        "event_id": envelope["hash"],
+    }
+
+
+@pytest.mark.parametrize("field", ["links", "capabilities", "service_endpoints", "delegations"])
+def test_rejects_null_collections(field):
+    actor = VECTORS["latest_pins"]["owner"]
+    with pytest.raises(AgentProtocolError) as exc:
+        validate_profile_payload({"id": actor, "name": "Ada", field: None}, actor)
+    assert exc.value.code == "invalid_event"

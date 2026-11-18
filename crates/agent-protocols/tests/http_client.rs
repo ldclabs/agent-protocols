@@ -735,6 +735,26 @@ fn delegation_client_round_trips_every_endpoint() {
 }
 
 #[test]
+fn delegation_history_stops_on_a_repeated_cursor() {
+    let server = MockServer::start();
+    for _ in 0..2 {
+        server.enqueue(200, r#"{"result":[],"next_cursor":"same"}"#);
+    }
+    block_on(async {
+        let client = DelegationClient::with_client(&server.base_url, no_proxy_client());
+        assert_eq!(
+            client
+                .all_delegation_events("del_1")
+                .await
+                .unwrap_err()
+                .code(),
+            Some("invalid_response")
+        );
+    });
+    assert_eq!(server.requests().len(), 2);
+}
+
+#[test]
 fn delegation_client_prefers_discovered_endpoints_and_pages_history() {
     let server = MockServer::start();
     let base = server.base_url.clone();

@@ -2,6 +2,15 @@
 
 Notable changes to the Agent Protocols draft specifications and SDKs. The Rust crate, the TypeScript package, and the Python package share one version number.
 
+## 0.13.0 — 2026-11-18
+
+- The Rust SDK requires Rust 1.88 or later. The npm package includes the TypeScript sources referenced by its JavaScript and declaration maps.
+- All three SDKs expose `MemoryNonceStore.prune` (`MemoryNonceStore::prune` in Rust). Periodic cleanup removes expired actor records and returns their count. Mail relay maintenance also prunes its in-memory nonce cache.
+- Identity validates signed event timestamps and decimal nonce headers, retains nonces for the full live-write window, and hashes each envelope once during verification. Python derives JWT audiences for IPv6 and internationalized hostnames.
+- Profile materialization preserves omitted fields and explicit empty collections. The shared vectors now check complete documents. Delegation history detects repeated cursors, and Discourse archives verify each signed event's room binding.
+- Knowledge queries reject checkpoint rollback and verify each paginated record once. The Rust connector accepts integer-valued JSON numbers when reading Knowledge records. Mail packet listing copies only the records returned on the requested page.
+- Python and TypeScript validate the original UTF-8 bytes on Knowledge HTTP reads. TypeScript also applies strict decoding to bounded principal reads.
+
 ## 0.12.6 — 2026-10-24
 
 ### Specifications

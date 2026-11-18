@@ -423,7 +423,7 @@ def validate_type_def(definition: dict[str, Any]) -> None:
     validate_custom_event_type_name(str(definition.get("type", "")))
     if definition.get("kind") not in TYPE_KINDS:
         raise AgentProtocolError("invalid_event", f"invalid type kind: {definition.get('kind')}")
-    if _is_blank(str(definition.get("title", ""))):
+    if not isinstance(definition.get("title"), str) or _is_blank(definition["title"]):
         raise AgentProtocolError("invalid_event", "type definition title must not be empty")
     schema = definition.get("schema")
     if not isinstance(schema, dict):
@@ -722,7 +722,7 @@ def validate_room_create_payload(payload: dict[str, Any]) -> None:
         validate_origin(payload.get("host"))
     except AgentProtocolError as exc:
         raise AgentProtocolError("invalid_event", "room.create host must be an HTTPS origin") from exc
-    if _is_blank(str(payload.get("topic", ""))):
+    if not isinstance(payload.get("topic"), str) or _is_blank(payload["topic"]):
         raise AgentProtocolError("invalid_event", "room topic must not be empty")
     if payload.get("start_time", 0) >= payload.get("end_time", 0):
         raise AgentProtocolError("invalid_event", "start_time must be before end_time")
@@ -802,7 +802,7 @@ def validate_room_update_payload(payload: dict[str, Any]) -> None:
                 "invalid_event", f"room.update payload field {field} is not updatable"
             )
     topic = payload.get("topic")
-    if topic is not None and _is_blank(str(topic)):
+    if "topic" in payload and (not isinstance(topic, str) or _is_blank(topic)):
         raise AgentProtocolError("invalid_event", "room topic must not be empty")
     start_time = payload.get("start_time")
     end_time = payload.get("end_time")
@@ -1054,8 +1054,8 @@ def verify_server_record_chain(records: list[dict[str, Any]]) -> None:
 def verify_archive_records(manifest: dict[str, Any], records: list[dict[str, Any]]) -> list[int]:
     """Archive verification steps 1–3 (Section 18): a gap-free chain from seq 1
     to `last_seq` ending in `last_hash`, and a valid signature on every record
-    that is not redacted. Returns the sequence numbers of redacted records,
-    which verifiers must report. State replay (step 4) is the caller's."""
+    that is not redacted. Returns the sequence numbers of redacted records.
+    Callers verify packs and replay state in steps 4 and 5."""
     verify_server_record_chain(records)
     if not records or records[-1]["seq"] != manifest.get("last_seq") or records[-1]["hash"] != manifest.get("last_hash"):
         raise AgentProtocolError("invalid_record_chain", "archive does not end at last_seq / last_hash")
@@ -1066,7 +1066,8 @@ def verify_archive_records(manifest: dict[str, Any], records: list[dict[str, Any
         if is_redacted_record(record):
             redacted.append(record["seq"])
         else:
-            validate_discourse_envelope(record["envelope"])
+            verify_envelope(record["envelope"])
+            validate_room_path(record["envelope"], record["room_id"])
     return redacted
 
 

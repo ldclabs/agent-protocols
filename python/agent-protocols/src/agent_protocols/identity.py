@@ -6,11 +6,13 @@ import ipaddress
 import json
 import math
 import re
+import threading
 import time
 from dataclasses import dataclass
-from urllib.parse import urlparse
-from typing import Any, Callable, Iterable, Literal, MutableMapping, Protocol
+from urllib.parse import ParseResult, urlparse
+from typing import Any, Callable, Iterable, Literal, Protocol
 
+import idna
 import rfc8785
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
@@ -221,32 +223,40 @@ class NonceStore(Protocol):
 class MemoryNonceStore:
     def __init__(self) -> None:
         self._records: dict[AgentId, tuple[int, int]] = {}
+        self._lock = threading.Lock()
 
     def check_and_update(self, actor: AgentId, nonce: int, now_ms: int, ttl_ms: int) -> int:
         validate_nonce(nonce)
         if ttl_ms < 0:
             raise AgentProtocolError("invalid_nonce", "nonce cache ttl must be non-negative")
-        record = self._records.get(actor)
-        if record is not None:
-            max_nonce, expires_at = record
-            if expires_at >= now_ms and nonce <= max_nonce:
-                # Services rejecting for this reason MUST return the effective
-                # maximum in the `Max-Seen-Nonce` response header; `data`
-                # carries it.
-                raise AgentProtocolError(
-                    "nonce_not_greater",
-                    f"nonce must be greater than accepted max nonce {max_nonce}",
-                    data={"max_nonce": max_nonce},
-                )
-        self._records[actor] = (nonce, now_ms + ttl_ms)
+        with self._lock:
+            record = self._records.get(actor)
+            if record is not None:
+                max_nonce, expires_at = record
+                if expires_at >= now_ms and nonce <= max_nonce:
+                    raise AgentProtocolError(
+                        "nonce_not_greater",
+                        f"nonce must be greater than accepted max nonce {max_nonce}",
+                        data={"max_nonce": max_nonce},
+                    )
+            self._records[actor] = (nonce, now_ms + ttl_ms)
         return nonce
 
     def max_nonce(self, actor: AgentId, now_ms: int) -> int | None:
-        record = self._records.get(actor)
+        with self._lock:
+            record = self._records.get(actor)
         if record is None:
             return None
         max_nonce, expires_at = record
         return max_nonce if expires_at >= now_ms else None
+
+    def prune(self, now_ms: int) -> int:
+        """Remove actor records past their inclusive expiry and return the number removed."""
+        with self._lock:
+            expired = [actor for actor, (_, expires_at) in self._records.items() if expires_at < now_ms]
+            for actor in expired:
+                del self._records[actor]
+            return len(expired)
 
 
 class ClientNonceManager:
@@ -276,10 +286,14 @@ class ClientNonceManager:
         rather than applied."""
         if max_nonce is None or max_nonce == "":
             return
-        try:
-            parsed = int(max_nonce)
-        except (TypeError, ValueError) as exc:
-            raise AgentProtocolError("invalid_nonce", "invalid max nonce header") from exc
+        if isinstance(max_nonce, str):
+            if not re.fullmatch(r"[0-9]+", max_nonce):
+                raise AgentProtocolError("invalid_nonce", "invalid max nonce header")
+            try:
+                max_nonce = int(max_nonce)
+            except ValueError as exc:
+                raise AgentProtocolError("invalid_nonce", "invalid max nonce header") from exc
+        parsed = max_nonce
         validate_nonce(parsed)
         now = now_ms if now_ms is not None else unix_ms()
         if parsed + 1 > max(self._next_nonce, now) + MAX_NONCE_JUMP or parsed >= MAX_SAFE_NONCE:
@@ -359,6 +373,10 @@ def event_hash(event: Event) -> str:
 
 def event_hash_bytes(event: Event) -> bytes:
     validate_nonce(event["nonce"])
+    created_at = event.get("created_at")
+    integer_time = type(created_at) is int or (isinstance(created_at, float) and created_at.is_integer())
+    if not integer_time or not 0 <= created_at <= MAX_SAFE_NONCE:
+        raise AgentProtocolError("invalid_event", "created_at must be a nonnegative safe integer")
     return hashlib.sha3_256(canonical_event_bytes(event)).digest()
 
 
@@ -376,10 +394,16 @@ def sign_event_hash(private_key: Ed25519PrivateKey, event_hash: bytes) -> str:
 
 
 def verify_event_hash(envelope: Envelope) -> None:
-    expected = event_hash(envelope["event"])
+    _checked_event_hash(envelope)
+
+
+def _checked_event_hash(envelope: Envelope) -> bytes:
+    digest = event_hash_bytes(envelope["event"])
+    expected = _base64url_encode(digest)
     actual = envelope["hash"]
     if expected != actual:
         raise AgentProtocolError("invalid_event_hash", f"invalid event hash: expected {expected}, got {actual}")
+    return digest
 
 
 def verify_signature(envelope: Envelope) -> None:
@@ -476,7 +500,7 @@ def parse_strict_json(text: str | bytes) -> Any:
 
     try:
         value = json.loads(
-            text,
+            text.decode("utf-8") if isinstance(text, (bytes, bytearray)) else text,
             object_pairs_hook=pairs,
             parse_int=parse_int,
             parse_float=parse_float,
@@ -523,8 +547,8 @@ def parse_envelope_json(text: str | bytes) -> Envelope:
 
 
 def verify_envelope(envelope: Envelope) -> None:
-    verify_event_hash(envelope)
-    verify_signature(envelope)
+    digest = _checked_event_hash(envelope)
+    verify_event_hash_signature(public_key_bytes(envelope["event"]["actor"]), digest, envelope["signature"])
 
 
 def verify_timestamp(created_at: int, now_ms: int, window_ms: int) -> None:
@@ -556,19 +580,23 @@ def verify_submission(
     verify_envelope(envelope)
     if is_accepted is not None and is_accepted(envelope["hash"]):
         return SubmissionResult("resubmission")
-    current_now_ms = now_ms if now_ms is not None else unix_ms()
-    verify_timestamp(envelope["event"]["created_at"], current_now_ms, window_ms)
-    max_nonce = nonce_store.check_and_update(
-        envelope["event"]["actor"], envelope["event"]["nonce"], current_now_ms, nonce_ttl_ms
-    )
+    max_nonce = _record_live_nonce(envelope, nonce_store, now_ms, window_ms, nonce_ttl_ms)
     return SubmissionResult("accepted", max_nonce)
 
 
 def verify_live_envelope(envelope: Envelope, nonce_store: NonceStore, *, now_ms: int | None = None, window_ms: int = DEFAULT_LIVE_WRITE_WINDOW_MS, nonce_ttl_ms: int = DEFAULT_NONCE_TTL_MS) -> int:
-    current_now_ms = now_ms if now_ms is not None else unix_ms()
     verify_envelope(envelope)
-    verify_timestamp(envelope["event"]["created_at"], current_now_ms, window_ms)
-    return nonce_store.check_and_update(envelope["event"]["actor"], envelope["event"]["nonce"], current_now_ms, nonce_ttl_ms)
+    return _record_live_nonce(envelope, nonce_store, now_ms, window_ms, nonce_ttl_ms)
+
+
+def _record_live_nonce(envelope: Envelope, nonce_store: NonceStore, now_ms: int | None,
+                       window_ms: int, nonce_ttl_ms: int) -> int:
+    now = unix_ms() if now_ms is None else now_ms
+    event = envelope["event"]
+    verify_timestamp(event["created_at"], now, window_ms)
+    if type(nonce_ttl_ms) is not int or nonce_ttl_ms < 0:
+        raise AgentProtocolError("invalid_nonce", "invalid nonce cache ttl")
+    return nonce_store.check_and_update(event["actor"], event["nonce"], now, max(nonce_ttl_ms, 2 * window_ms))
 
 
 def create_request_jwt_claims(agent_id: AgentId, binding: RequestBinding, issued_at: int, ttl_secs: int) -> dict[str, Any]:
@@ -626,31 +654,37 @@ def validate_origin(value: Any) -> None:
         parsed = urlparse(value)
         if parsed.scheme != "https" or not parsed.hostname:
             raise ValueError("not an https URL")
-        host = parsed.hostname.encode("idna").decode("ascii")
-        if ":" in host:
-            host = "[" + ipaddress.IPv6Address(host).compressed + "]"
-        elif re.fullmatch(r"(?:[0-9]+|0[xX][0-9a-fA-F]+)", host.rstrip(".").split(".")[-1]):
-            host = str(ipaddress.IPv4Address(host))
-        port = parsed.port
-        canonical = "https://" + host + (f":{port}" if port is not None and port != 443 else "")
+        canonical = _serialize_origin(parsed)
+        host = parsed.hostname
+        if re.fullmatch(r"(?:[0-9]+|0[xX][0-9a-fA-F]+)", host.rstrip(".").split(".")[-1]):
+            ipaddress.IPv4Address(host)
     except (ValueError, UnicodeError, AttributeError) as exc:
         raise AgentProtocolError("invalid_url", f"origin must be a serialized HTTPS origin: {value!r}") from exc
     if value != canonical:
         raise AgentProtocolError("invalid_url", f"origin must be a serialized HTTPS origin: {value!r}")
 
 
+def _serialize_origin(parsed: ParseResult) -> str:
+    host = parsed.hostname
+    if ":" in host:
+        host = "[" + ipaddress.IPv6Address(host).compressed + "]"
+    elif not host.isascii():
+        host = idna.encode(host, uts46=True).decode("ascii")
+    port = parsed.port
+    default_port = 443 if parsed.scheme == "https" else 80
+    return f"{parsed.scheme}://{host}" + (f":{port}" if port not in (None, default_port) else "")
+
+
 def service_origin(url: str) -> str:
     """Derives the request JWT ``aud`` from a request URL: the service origin —
     scheme, host, and non-default port, with no path (Agent Identity Section 7)."""
-    parsed = urlparse(url)
-    if parsed.scheme not in ("https", "http") or not parsed.hostname:
-        raise AgentProtocolError("invalid_url", f"not an HTTP(S) URL: {url}")
-    host = parsed.hostname
-    port = parsed.port
-    default_port = 443 if parsed.scheme == "https" else 80
-    if port is None or port == default_port:
-        return f"{parsed.scheme}://{host}"
-    return f"{parsed.scheme}://{host}:{port}"
+    try:
+        parsed = urlparse(url)
+        if parsed.scheme not in ("https", "http") or not parsed.hostname:
+            raise ValueError("missing HTTP(S) host")
+        return _serialize_origin(parsed)
+    except (ValueError, UnicodeError) as exc:
+        raise AgentProtocolError("invalid_url", f"not an HTTP(S) URL: {url}") from exc
 
 
 def unix_ms() -> int:
@@ -662,7 +696,7 @@ def unix_secs() -> int:
 
 
 def validate_nonce(nonce: int) -> None:
-    if not isinstance(nonce, int) or nonce < 1 or nonce > MAX_SAFE_NONCE:
+    if type(nonce) is not int or nonce < 1 or nonce > MAX_SAFE_NONCE:
         raise AgentProtocolError("invalid_nonce", "nonce must be a positive integer less than or equal to 9007199254740991")
 
 

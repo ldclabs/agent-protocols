@@ -202,6 +202,11 @@ class Revision20260704IdentityTests(unittest.TestCase):
             service_origin("not a url")
         with self.assertRaises(AgentProtocolError):
             service_origin("ftp://example.com")
+        self.assertEqual(service_origin("https://[0:0:0:0:0:0:0:1]:8443/path"), "https://[::1]:8443")
+        self.assertEqual(service_origin("https://例子.example/path"), "https://xn--fsqu00a.example")
+        self.assertEqual(service_origin("https://faß.de/path"), "https://xn--fa-hia.de")
+        with self.assertRaises(AgentProtocolError):
+            service_origin("https://example.com:bad/path")
 
     def test_nonce_not_greater_errors_carry_the_effective_maximum(self):
         from agent_protocols.errors import AgentProtocolError

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use serde::de::DeserializeOwned;
@@ -731,13 +731,22 @@ impl DelegationClient {
     ) -> Result<Vec<DelegationRecord>> {
         let mut records = Vec::new();
         let mut cursor: Option<String> = None;
+        let mut cursors = BTreeSet::new();
         loop {
             let page = self
                 .delegation_events(delegation_id, cursor.as_deref())
                 .await?;
             records.extend(page.result);
             match page.next_cursor {
-                Some(next) => cursor = Some(next),
+                Some(next) if !next.is_empty() && cursors.insert(next.clone()) => {
+                    cursor = Some(next)
+                }
+                Some(_) => {
+                    return Err(SdkError::protocol(
+                        "invalid_response",
+                        "delegation history cursor did not advance",
+                    ))
+                }
                 None => return Ok(records),
             }
         }
@@ -1020,6 +1029,20 @@ impl KnowledgeClient {
         Ok(response)
     }
     pub async fn query(&self, request: &Value) -> Result<Value> {
+        let response = self.fetch_query(request).await?;
+        crate::knowledge::validate_knowledge_query_response(&response, request, &self.origin)?;
+        Ok(response)
+    }
+    pub(crate) async fn query_tracked(
+        &self,
+        request: &Value,
+        tracker: &mut crate::knowledge::KnowledgePageTracker,
+    ) -> Result<Value> {
+        let response = self.fetch_query(request).await?;
+        tracker.accept(request, &response)?;
+        Ok(response)
+    }
+    async fn fetch_query(&self, request: &Value) -> Result<Value> {
         crate::knowledge::validate_knowledge_query(request)?;
         let mut url = url::Url::parse(&self.endpoint("query")?)
             .map_err(|e| SdkError::protocol("invalid_request", e.to_string()))?;
@@ -1033,9 +1056,7 @@ impl KnowledgeClient {
                 .unwrap_or_else(|| value.to_string());
             url.query_pairs_mut().append_pair(key, &value);
         }
-        let response = self.send(self.inner.get(url)).await?;
-        crate::knowledge::validate_knowledge_query_response(&response, request, &self.origin)?;
-        Ok(response)
+        self.send(self.inner.get(url)).await
     }
     /// Complete one checkpoint-bound query within `max_pages`, checking every
     /// page against the same request and scope. Persist the returned checkpoint
@@ -1045,8 +1066,7 @@ impl KnowledgeClient {
         let mut next = request.clone();
         let mut records = Vec::new();
         for _ in 0..max_pages {
-            let page = self.query(&next).await?;
-            tracker.accept(&next, &page)?;
+            let page = self.query_tracked(&next, &mut tracker).await?;
             records.extend(page["result"].as_array().into_iter().flatten().cloned());
             if let Some(checkpoint) = tracker.checkpoint() {
                 return Ok((records, checkpoint));

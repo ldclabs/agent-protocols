@@ -2044,7 +2044,7 @@ pub fn verify_archive_chain(records: &[ArchiveRecord]) -> Result<()> {
 /// Archive verification steps 1–3 (Section 18): a gap-free chain from seq 1
 /// to `last_seq` ending in `last_hash`, and a valid signature on every record
 /// that is not redacted. Returns the sequence numbers of redacted records,
-/// which verifiers must report. State replay (step 4) is the caller's.
+/// which verifiers must report. Callers verify packs and replay state in steps 4 and 5.
 pub fn verify_archive_records(
     manifest: &ArchiveManifest,
     records: &[ArchiveRecord],
@@ -2067,7 +2067,10 @@ pub fn verify_archive_records(
         }
         match record {
             ArchiveRecord::Redacted(r) => redacted.push(r.seq),
-            ArchiveRecord::Signed(r) => validate_discourse_envelope(&r.envelope)?,
+            ArchiveRecord::Signed(r) => {
+                verify_envelope(&r.envelope)?;
+                validate_room_path(&r.envelope, &r.room_id)?;
+            }
         }
     }
     Ok(redacted)
@@ -2352,6 +2355,27 @@ mod tests {
         let mut short = manifest.clone();
         short.last_hash = records[0].hash.clone();
         assert!(verify_archive_records(&short, &signed).is_err());
+
+        let misplaced = build_server_record(
+            "other-room",
+            1,
+            None,
+            records[1].accepted_at,
+            records[1].envelope.clone(),
+        )
+        .unwrap();
+        let other = ArchiveManifest {
+            room_id: misplaced.room_id.clone(),
+            last_seq: 1,
+            last_hash: misplaced.hash.clone(),
+            ..manifest
+        };
+        assert_eq!(
+            verify_archive_records(&other, &[ArchiveRecord::Signed(misplaced)])
+                .unwrap_err()
+                .code(),
+            Some("room_id_mismatch")
+        );
 
         let create: RoomCreatePayload =
             serde_json::from_value(records[0].envelope.event.payload.clone()).unwrap();

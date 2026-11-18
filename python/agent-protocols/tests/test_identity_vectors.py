@@ -118,8 +118,9 @@ def test_max_seen_nonce_jumps_are_bounded(vector):
         manager.observe_max_nonce(vector["header"], vector["now_ms"])
         assert manager.peek() == vector["next_after"]
     else:
-        with pytest.raises(AgentProtocolError, match="jumps too far|nonce"):
+        with pytest.raises(AgentProtocolError) as error:
             manager.observe_max_nonce(vector["header"], vector["now_ms"])
+        assert error.value.code == "invalid_nonce"
         assert manager.peek() == vector["next_nonce"]
 
 

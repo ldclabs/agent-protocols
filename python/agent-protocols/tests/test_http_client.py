@@ -96,6 +96,7 @@ class ProfileClientTests(unittest.TestCase):
             [
                 FakeResponse(None, status=500, text="boom"),
                 FakeResponse(body, status=409, headers={"Max-Seen-Nonce": "10"}),
+                FakeResponse({}, status=304),
             ]
         )
         client = ProfileClient("https://api.example.com", session=session)
@@ -107,6 +108,9 @@ class ProfileClientTests(unittest.TestCase):
         self.assertEqual(coded.exception.code, "nonce_not_greater")
         self.assertEqual(coded.exception.data, {"max_nonce": 10})
         self.assertEqual(coded.exception.max_seen_nonce, "10")
+        with self.assertRaises(HttpResponseError) as cached:
+            client.get_profile(AGENT_ID)
+        self.assertEqual(cached.exception.status, 304)
 
 
 class DiscourseClientTests(unittest.TestCase):
@@ -198,6 +202,14 @@ DISCOVERY = {"protocol": "agent-delegation/1.0", "service": "https://api.al.ink"
 
 
 class DelegationClientTests(unittest.TestCase):
+    def test_history_stops_on_a_repeated_cursor(self):
+        page = FakeResponse({"result": [], "next_cursor": "same"})
+        session = FakeSession([page, page])
+        with self.assertRaises(AgentProtocolError) as error:
+            DelegationClient("https://api.example.com", session).all_delegation_events("del_1")
+        self.assertEqual(error.exception.code, "invalid_response")
+        self.assertEqual(len(session.calls), 2)
+
     def test_every_endpoint_uses_expected_method_and_path(self):
         responses = [FakeResponse({"ok": True}) for _ in range(6)]
         responses[1] = FakeResponse(PRINCIPAL_DOCUMENT)

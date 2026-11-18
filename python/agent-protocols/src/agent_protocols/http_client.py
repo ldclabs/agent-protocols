@@ -54,7 +54,7 @@ class HttpResponseError(Exception):
 
 def _read_json(response: Any) -> Any:
     status = getattr(response, "status_code", 200)
-    if status >= 400:
+    if not 200 <= status < 300:
         headers = getattr(response, "headers", None) or {}
         raise HttpResponseError(status, getattr(response, "text", ""), headers.get(MAX_NONCE_HEADER))
     return parse_strict_json(response.content)
@@ -83,7 +83,7 @@ def _read_bounded_json(response: Any, limit: int, deadline: float) -> Any:
         response.close()
     body = b"".join(chunks)
     status = getattr(response, "status_code", 200)
-    if status >= 400:
+    if not 200 <= status < 300:
         headers = getattr(response, "headers", None) or {}
         raise HttpResponseError(status, body.decode("utf-8", errors="replace"), headers.get(MAX_NONCE_HEADER))
     return parse_strict_json(body)
@@ -348,12 +348,18 @@ class DelegationClient:
         """Every accepted record of a credential, following `next_cursor`."""
         records: list[dict[str, Any]] = []
         cursor: str | None = None
+        cursors: set[str] = set()
         while True:
             page = self.delegation_events(delegation_id, cursor)
-            records.extend(page.get("result", []))
+            if not isinstance(page, dict) or not isinstance(page.get("result"), list):
+                raise AgentProtocolError("invalid_response", "invalid delegation history page")
+            records.extend(page["result"])
             cursor = page.get("next_cursor")
             if cursor is None:
                 return records
+            if not isinstance(cursor, str) or not cursor or cursor in cursors:
+                raise AgentProtocolError("invalid_response", "delegation history cursor did not advance")
+            cursors.add(cursor)
 
     def submit_delegation_event(self, envelope: Envelope) -> dict[str, Any]:
         return _read_json(self.session.post(self.delegations_url, json=envelope))
@@ -478,7 +484,7 @@ class KnowledgeClient:
         if status != 200:
             raise HttpResponseError(status, getattr(response, 'text', ''), (getattr(response, 'headers', {}) or {}).get(MAX_NONCE_HEADER))
         try:
-            return parse_strict_json(response.text)
+            return parse_strict_json(response.content)
         except (AgentProtocolError, TypeError, ValueError) as exc:
             raise AgentProtocolError('invalid_response', 'Knowledge response violates strict I-JSON') from exc
 
@@ -502,9 +508,12 @@ class KnowledgeClient:
 
     def query(self, request: dict[str, Any] | None = None) -> dict[str, Any]:
         request = validate_knowledge_query({} if request is None else request)
-        result = self._request('GET', _query(self._endpoints['query'], request))
+        result = self._fetch_query(request)
         validate_knowledge_query_response(result, request, self.base_url)
         return result
+
+    def _fetch_query(self, request: dict[str, Any]) -> Any:
+        return self._request('GET', _query(self._endpoints['query'], request))
 
     def query_pages(self, request: dict[str, Any] | None = None) -> Iterator[dict[str, Any]]:
         """Yield validated pages of one checkpoint-bound enumeration.
@@ -513,11 +522,11 @@ class KnowledgeClient:
         iterator is exhausted; an interrupted scan restarts from the old value.
         """
         tracker = KnowledgePageTracker(self.base_url)
-        request = copy.deepcopy(request or {})
+        request = validate_knowledge_query({} if request is None else request)
         if 'cursor' in request:
             raise AgentProtocolError('invalid_request', 'query_pages must start without a cursor')
         while True:
-            page = self.query(request)
+            page = self._fetch_query(request)
             tracker.accept(request, page)
             next_cursor = page.get('next_cursor')
             yield page

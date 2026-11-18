@@ -185,19 +185,17 @@ test("profile vectors: payloads are accepted and rejected as listed", async () =
 });
 
 test("profile vectors: history materializes the greatest nonce", async () => {
-  const { latestProfileUpdate, validateProfileUpdate } = await import("./profile.js");
+  const { latestProfileUpdate, validateProfileUpdate } =
+    await import("./profile.js");
   const envelopes = profileVectors.history.envelopes;
   for (const envelope of envelopes) validateProfileUpdate(envelope);
-  const document = materializeProfile(latestProfileUpdate(envelopes)!) as unknown as Record<string, unknown>;
-  for (const [field, expected] of Object.entries(profileVectors.history.latest)) {
-    assert.deepEqual(document[field], expected, field);
-  }
+  const document = materializeProfile(latestProfileUpdate(envelopes)!);
+  assert.deepEqual(document, profileVectors.history.latest);
 });
 
 test("profile vectors: explicit empty arrays and objects verify and materialize as signed", async () => {
   const { validateProfileUpdate } = await import("./profile.js");
   const { envelope, document } = profileVectors.explicit_empty;
   validateProfileUpdate(envelope);
-  const materialized = materializeProfile(envelope) as unknown as Record<string, unknown>;
-  for (const [field, expected] of Object.entries(document)) assert.deepEqual(materialized[field], expected, field);
+  assert.deepEqual(materializeProfile(envelope), document);
 });

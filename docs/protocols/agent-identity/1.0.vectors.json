@@ -236,6 +236,20 @@
       "next_after": 10
     },
     {
+      "name": "reject a non-decimal header",
+      "next_nonce": 10,
+      "now_ms": 1000,
+      "header": "0x20",
+      "accepted": false
+    },
+    {
+      "name": "reject digit separators in a header",
+      "next_nonce": 10,
+      "now_ms": 1000,
+      "header": "1_500",
+      "accepted": false
+    },
+    {
       "name": "accept the largest allowed jump",
       "next_nonce": 10,
       "now_ms": 1000,

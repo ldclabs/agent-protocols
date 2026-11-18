@@ -1388,15 +1388,18 @@ export class MailRelayStore {
       "invalid cursor",
     );
     const after = cursor === undefined ? 0 : Number(cursor);
-    const rows = [...b.packets.values()]
-      .map((x) => x.record)
-      .filter(
-        (r) => r.seq > after && now < r.packet.event.payload.header.expires_at,
-      );
-    const result = clone(rows.slice(0, limit));
-    return rows.length > limit
-      ? { result, next_cursor: String(result.at(-1)!.seq) }
-      : { result };
+    const result: MailPacketRecord[] = [];
+    for (const { record } of b.packets.values()) {
+      if (
+        record.seq <= after ||
+        now >= record.packet.event.payload.header.expires_at
+      )
+        continue;
+      if (result.length === limit)
+        return { result, next_cursor: String(result.at(-1)!.seq) };
+      result.push(clone(record));
+    }
+    return { result };
   }
   delete(
     mailboxId: string,
@@ -1415,6 +1418,7 @@ export class MailRelayStore {
   /** Drop expired packets and tombstones, then forget mailboxes only after the current card and all packet/tombstone retention ends. */
   prune(now = this.clock()): void {
     safeTime(now);
+    if (this.nonces instanceof MemoryNonceStore) this.nonces.prune(now);
     for (const [mailboxId, b] of this.boxes) {
       this.dropExpired(b, now);
       for (const [id, t] of b.tombstones)

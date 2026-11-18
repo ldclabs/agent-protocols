@@ -152,6 +152,15 @@ impl SdkError {
         match self {
             Self::Protocol { code, .. } | Self::ProtocolWithData { code, .. } => Some(code),
             Self::HttpStatus { code, .. } => code.as_deref(),
+            Self::InvalidAgentId(_) | Self::InvalidAgentIdPrefix => Some("invalid_agent_id"),
+            Self::InvalidPublicKeyLength(_) => Some("invalid_public_key"),
+            Self::Base64(_) => Some("invalid_encoding"),
+            Self::InvalidEventProtocol { .. } => Some("invalid_event_protocol"),
+            Self::InvalidEventType { .. } => Some("invalid_event_type"),
+            Self::InvalidNonce(_) => Some("invalid_nonce"),
+            Self::MissingRoomId => Some("missing_room_id"),
+            Self::RoomIdMismatch { .. } => Some("room_id_mismatch"),
+            Self::InvalidPayload(_) => Some("invalid_payload"),
             Self::InvalidSignatureLength(_) | Self::Ed25519(_) => Some("invalid_signature"),
             Self::InvalidEventHash { .. } | Self::InvalidEventHashLength(_) => {
                 Some("invalid_event_hash")

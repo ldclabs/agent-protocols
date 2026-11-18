@@ -534,11 +534,25 @@ export class DelegationClient {
     delegationId: string,
   ): Promise<DelegationEventsResponse["result"]> {
     const records: DelegationEventsResponse["result"] = [];
+    const cursors = new Set<string>();
     let cursor: string | undefined;
     do {
       const page = await this.delegationEvents(delegationId, cursor);
+      if (!Array.isArray(page?.result))
+        throw protocolError(
+          "invalid_response",
+          "invalid delegation history page",
+        );
       records.push(...page.result);
       cursor = page.next_cursor;
+      if (cursor !== undefined) {
+        if (typeof cursor !== "string" || !cursor || cursors.has(cursor))
+          throw protocolError(
+            "invalid_response",
+            "delegation history cursor did not advance",
+          );
+        cursors.add(cursor);
+      }
     } while (cursor !== undefined);
     return records;
   }
@@ -670,7 +684,10 @@ export async function readProtocolJson<T>(response: Response): Promise<T> {
       response.headers?.get?.(MAX_NONCE_HEADER) ?? undefined,
     );
   }
-  const bytes = await response.arrayBuffer();
+  return parseProtocolBytes<T>(await response.arrayBuffer());
+}
+
+function parseProtocolBytes<T>(bytes: ArrayBuffer | Uint8Array): T {
   let text: string;
   try {
     text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
@@ -682,7 +699,7 @@ export async function readProtocolJson<T>(response: Response): Promise<T> {
   return parseStrictJson(text) as T;
 }
 
-/** Like {@link readJson}, but rejects a body over `limit` bytes. */
+/** Like {@link readProtocolJson}, but rejects a body over `limit` bytes. */
 async function readBoundedJson<T>(
   response: Response,
   limit: number,
@@ -691,7 +708,7 @@ async function readBoundedJson<T>(
     protocolError("payload_too_large", `response exceeds ${limit} bytes`);
   const declared = response.headers?.get?.("content-length");
   if (declared != null && Number(declared) > limit) throw tooLarge();
-  let text: string;
+  let bytes: Uint8Array;
   const reader = response.body?.getReader();
   if (reader) {
     const chunks: Uint8Array[] = [];
@@ -710,25 +727,24 @@ async function readBoundedJson<T>(
     } finally {
       reader.releaseLock();
     }
-    const bytes = new Uint8Array(count);
+    bytes = new Uint8Array(count);
     let at = 0;
     for (const chunk of chunks) {
       bytes.set(chunk, at);
       at += chunk.length;
     }
-    text = new TextDecoder().decode(bytes);
   } else {
-    text = await response.text();
-    if (new TextEncoder().encode(text).length > limit) throw tooLarge();
+    bytes = new Uint8Array(await response.arrayBuffer());
+    if (bytes.length > limit) throw tooLarge();
   }
   if (!response.ok) {
     throw new HttpResponseError(
       response.status,
-      text,
+      new TextDecoder().decode(bytes),
       response.headers?.get?.(MAX_NONCE_HEADER) ?? undefined,
     );
   }
-  return parseStrictJson(text) as T;
+  return parseProtocolBytes<T>(bytes);
 }
 
 /**
@@ -816,12 +832,13 @@ export class KnowledgeClient {
   }
   async query(request: KnowledgeQuery = {}): Promise<KnowledgeQueryResponse> {
     request = structuredClone(request);
-    validateKnowledgeQuery(request);
-    const result = await this.request(
-      addQuery(this.endpoints.query, { ...request }),
-    );
+    const result = await this.fetchQuery(request);
     validateKnowledgeQueryResponse(result, request, this.service);
     return result;
+  }
+  private fetchQuery(request: KnowledgeQuery): Promise<unknown> {
+    validateKnowledgeQuery(request);
+    return this.request(addQuery(this.endpoints.query, { ...request }));
   }
   /**
    * Validated pages of one checkpoint-bound enumeration. Persist the checkpoint
@@ -843,7 +860,10 @@ export class KnowledgeClient {
         ...request,
         ...(cursor === undefined ? {} : { cursor }),
       };
-      const response = await this.query(current);
+      // accept validates the raw response and its place in the traversal.
+      const response = (await this.fetchQuery(
+        current,
+      )) as KnowledgeQueryResponse;
       tracker.accept(current, response);
       cursor = response.next_cursor;
       yield response;
@@ -898,11 +918,10 @@ export class KnowledgeClient {
         "invalid_response",
         "response came from another origin",
       );
-    const text = await response.text();
     if (!response.ok)
       throw new HttpResponseError(
         response.status,
-        text,
+        await response.text(),
         response.headers.get(MAX_NONCE_HEADER) ?? undefined,
       );
     if (response.status !== 200)
@@ -910,8 +929,9 @@ export class KnowledgeClient {
         "invalid_response",
         "Knowledge success requires HTTP 200",
       );
+    const bytes = await response.arrayBuffer();
     try {
-      return parseStrictJson(text);
+      return parseProtocolBytes(bytes);
     } catch {
       throw protocolError(
         "invalid_response",

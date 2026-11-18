@@ -1,10 +1,22 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
-import { AgentSigner, MemoryNonceStore, verifySubmission } from "./identity.js";
-import { ProfileCache, validateProfileUpdate } from "./profile.js";
+import {
+  AgentSigner,
+  eventHashBytes,
+  MemoryNonceStore,
+  verifyLiveEnvelope,
+  verifySubmission,
+} from "./identity.js";
+import {
+  materializeProfile,
+  ProfileCache,
+  validateProfileUpdate,
+} from "./profile.js";
 import { verifyDelegationCredential } from "./delegation.js";
 import {
+  buildServerRecord,
+  verifyArchiveRecords,
   TypeRegistry,
   validateRoomCreatePayload,
   validateRoomUpdatePayload,
@@ -50,6 +62,25 @@ test("shared nonce vectors protect the inclusive last live millisecond", () => {
     );
 });
 
+test("signed clocks are safe integers and a custom nonce TTL covers the live window", () => {
+  const c = identity.replay_boundary;
+  for (const created_at of [-1, Number.MAX_SAFE_INTEGER + 1, 0.5, true]) {
+    assert.throws(() => eventHashBytes({ ...c.envelope.event, created_at }), {
+      code: "invalid_event",
+    });
+  }
+  const store = new MemoryNonceStore();
+  verifyLiveEnvelope(c.envelope, store, {
+    nowMs: c.accepted_at,
+    windowMs: c.window_ms,
+    nonceTtlMs: 1,
+  });
+  assert.equal(
+    store.maxNonce(c.envelope.event.actor, c.accepted_at + 2 * c.window_ms),
+    c.envelope.event.nonce,
+  );
+});
+
 for (const c of identity.http_json)
   test(`raw HTTP JSON: ${c.name}`, async () => {
     const client = new ProfileClient(
@@ -64,6 +95,39 @@ for (const c of identity.http_json)
         code: "invalid_event",
       });
   });
+
+test("materialized profiles omit fields absent from the update", () => {
+  const latest = profile.latest_pins.updates.new;
+  assert.deepEqual(materializeProfile(latest), {
+    ...latest.event.payload,
+    updated_at: latest.event.created_at,
+    event_id: latest.hash,
+  });
+});
+
+test("a signed room event belongs to the archived room", () => {
+  const { accepted_at, envelope } = discourse.records[1];
+  const record = buildServerRecord(
+    "other-room",
+    1,
+    null,
+    accepted_at,
+    envelope,
+  );
+  const manifest = {
+    protocol: "agent-discourse/1.0",
+    type: "room.archive" as const,
+    room_id: record.room_id,
+    url: "https://rooms.example/other-room",
+    generated_at: accepted_at,
+    last_seq: 1,
+    last_hash: record.hash,
+    formats: { jsonl: "https://rooms.example/other-room/log" },
+  };
+  assert.throws(() => verifyArchiveRecords(manifest, [record]), {
+    code: "room_id_mismatch",
+  });
+});
 
 test("shared Profile pins survive restart and reject rollback or nonce conflicts", () => {
   const c = profile.latest_pins;

@@ -64,6 +64,12 @@ pub fn validate_knowledge_query_response(
         return Err(fail("invalid_response", "query page exceeds limit"));
     }
     let mut last = request["after_seq"].knowledge_u64().unwrap_or(0);
+    if response["checkpoint"].knowledge_u64().unwrap_or(0) < last {
+        return Err(fail(
+            "invalid_response",
+            "query checkpoint precedes after_seq",
+        ));
+    }
     for record in records {
         let seq = record["seq"].knowledge_u64().unwrap_or(0);
         if seq <= last || !knowledge_query_matches(&record["envelope"], request)? {

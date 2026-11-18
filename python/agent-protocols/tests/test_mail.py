@@ -8,7 +8,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from agent_protocols import (
     AgentSigner, AgentProtocolError, MailCardCache, MailEncryptionKey, MailInbox,
     MailKeyring, MailRelayStore, MemoryNonceStore, decrypt_mail, encrypt_mail as sdk_encrypt_mail,
-    create_mail_message, mail_part, new_mail_id, sign_mail_event, validate_mail_reply,
+    create_mail_message, mail_part, new_mail_id, validate_mail_reply,
     verify_mail_owner_jwt,
 )
 from agent_protocols import mail
@@ -154,6 +154,11 @@ def test_relay_publication_atomic_nonce_ownership_and_retry():
     other_box = signed_change(ENVS['card'], nonce=101, mailbox_id=new_mail_id())
     assert code_of(lambda: relay.publish(other_box, now_ms=NOW)) == 'nonce_not_greater'
     assert relay.card(MAILBOX)['envelope'] == ENVS['rotated_card']
+    expires_at = NOW + 2 * mail.MAIL_FUTURE_SKEW_MS
+    relay.prune(now_ms=expires_at)
+    assert shared.max_nonce(OWNER, expires_at) == 101
+    relay.prune(now_ms=expires_at + 1)
+    assert shared.max_nonce(OWNER, NOW) is None
     restored = MailRelayStore.from_snapshot(relay.snapshot(), nonce_store=shared)
     assert restored.card(MAILBOX) == relay.card(MAILBOX)
 

@@ -352,6 +352,14 @@ test("HTTP defaults to v1 routes and never guesses optional search", async () =>
 test("HTTP rejects duplicate JSON, tampering, wrong IDs, wrong scope, redirects and cross-origin endpoints", async () => {
   const engine = store();
   const record = engine.submit(env("original"));
+  const body = new TextEncoder().encode(
+    JSON.stringify({ ...engine.query(), note: "~" }),
+  );
+  body[body.lastIndexOf(0x7e)] = 0xff;
+  await assert.rejects(
+    new KnowledgeClient(service, async () => new Response(body)).query(),
+    code("invalid_response"),
+  );
   await assert.rejects(
     () =>
       new KnowledgeClient(

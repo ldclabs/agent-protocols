@@ -988,6 +988,22 @@ fn knowledge_publish_query_search_and_status() {
             json!({ "services": [service], "type": "knowledge.retract", "payload": { "target": id, "reason": "superseded" } }),
         )
         .await;
+        // A service may encode JSON integers with a fractional part of zero.
+        let mut batch = services
+            .knowledge
+            .lock()
+            .unwrap()
+            .batch(&json!({"hashes": [&id]}), unix_ms())
+            .unwrap();
+        let record = &mut batch["result"][0];
+        for field in ["seq", "accepted_at"] {
+            record[field] = json!(record[field].as_f64().unwrap());
+        }
+        let event = &mut record["envelope"]["event"];
+        for field in ["nonce", "created_at"] {
+            event[field] = json!(event[field].as_f64().unwrap());
+        }
+        services.fixture("/v1/knowledge/batch", batch);
         let status = call(
             &mut bob,
             TOOL_KNOWLEDGE_STATUS,

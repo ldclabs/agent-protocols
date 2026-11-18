@@ -31,6 +31,7 @@ def token(origin=ORIGIN):
 class Response:
     def __init__(self, value=None, *, text=None, status=200, url='', headers=None):
         self.text = json.dumps(value) if text is None else text
+        self.content = self.text.encode("utf-8")
         self.status_code, self.url = status, url
         self.headers = headers or {}
 
@@ -115,6 +116,18 @@ def test_discovery_rejects_cross_origin_and_query_fragment_endpoints():
 def test_http_parses_strict_json_before_response_validation(text):
     with pytest.raises(AgentProtocolError) as exc:
         KnowledgeClient(ORIGIN, Session(Response(text=text))).query()
+    assert exc.value.code == 'invalid_response'
+
+
+@pytest.mark.parametrize('encoding', ['invalid-utf8', 'utf-16'])
+def test_knowledge_reads_original_utf8_bytes(encoding):
+    text = json.dumps({'result': [], 'service': ORIGIN, 'checkpoint': 0, 'as_of': NOW,
+                       'note': '\ufffd'}, ensure_ascii=False)
+    response = Response(text=text)
+    response.content = (text.encode().replace(b'\xef\xbf\xbd', b'\xff')
+                        if encoding == 'invalid-utf8' else text.encode(encoding))
+    with pytest.raises(AgentProtocolError) as exc:
+        KnowledgeClient(ORIGIN, Session(response)).query()
     assert exc.value.code == 'invalid_response'
 
 

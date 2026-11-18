@@ -6,7 +6,7 @@ resolver = "2"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/ldclabs/agent-protocols"
-rust-version = "1.85"
+rust-version = "1.88"
 
 [workspace.dependencies]
 base64 = "0.23"

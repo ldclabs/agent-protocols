@@ -225,6 +225,13 @@ export function validateProfilePayload(
     if (!isRecord(hint.principal))
       invalid("delegation hint requires a principal");
     requireUrl(hint.principal.id, ["https:"], "delegation principal id");
+    for (const field of ["type", "name"]) {
+      if (
+        hint.principal[field] !== undefined &&
+        typeof hint.principal[field] !== "string"
+      )
+        invalid(`delegation principal ${field} must be a string`);
+    }
     if (
       hint.relationship !== undefined &&
       typeof hint.relationship !== "string"
@@ -293,18 +300,8 @@ export function materializeProfile(
   envelope: Envelope<ProfileUpdatePayload>,
 ): AgentProfile {
   validateProfileUpdate(envelope);
-  const payload = envelope.event.payload;
   return {
-    id: payload.id,
-    name: payload.name,
-    description: payload.description,
-    avatar_url: payload.avatar_url,
-    provider: payload.provider,
-    capabilities: payload.capabilities ?? [],
-    service_endpoints: payload.service_endpoints ?? [],
-    links: payload.links ?? [],
-    delegations: payload.delegations ?? [],
-    extra: payload.extra ?? {},
+    ...structuredClone(envelope.event.payload),
     updated_at: envelope.event.created_at,
     event_id: envelope.hash,
   };

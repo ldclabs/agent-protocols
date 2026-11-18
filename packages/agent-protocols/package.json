@@ -1,6 +1,6 @@
 {
   "name": "agent-protocols",
-  "version": "0.12.6",
+  "version": "0.13.0",
   "description": "TypeScript SDK for Agent Identity, Agent Profile, Agent Delegation, Agent Discourse, Agent Knowledge, and Agent Mail protocols",
   "type": "module",
   "license": "MIT",
@@ -53,6 +53,8 @@
   },
   "files": [
     "dist",
+    "src/**/*.ts",
+    "!src/**/*.test.ts",
     "README.md"
   ],
   "scripts": {

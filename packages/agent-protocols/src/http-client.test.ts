@@ -350,6 +350,18 @@ test("DelegationClient uses unreserved delegation ids unencoded and rejects othe
   assert.equal(calls.length, 2, "invalid ids were rejected before fetch");
 });
 
+test("delegation history stops on a repeated cursor", async () => {
+  const page = { body: { result: [], next_cursor: "same" } };
+  const { fetchImpl, calls } = makeFetch([page, page]);
+  await assert.rejects(
+    new DelegationClient(PRINCIPAL_ID, fetchImpl).allDelegationEvents("del_1"),
+    {
+      code: "invalid_response",
+    },
+  );
+  assert.equal(calls.length, 2);
+});
+
 test("DelegationClient.discover prefers the discovery endpoints and pages events", async () => {
   const { fetchImpl, calls } = makeFetch([
     {
@@ -696,6 +708,23 @@ test("principal resolution discards malformed copy authority and rejects HTTPS d
 
 test("principal reads are bounded in time and size", async () => {
   const limit = 1024 * 1024;
+  const body = new TextEncoder().encode(
+    JSON.stringify({
+      id: PRINCIPAL_ID,
+      protocol: "agent-delegation/1.0",
+      updated_at: 1000,
+      controllers: [],
+      name: "~",
+    }),
+  );
+  body[body.lastIndexOf(0x7e)] = 0xff;
+  await assert.rejects(
+    new DelegationClient(
+      PRINCIPAL_ID,
+      async () => new Response(body),
+    ).principal(),
+    { code: "invalid_event" },
+  );
   let init: RequestInit | undefined;
   const streamed = (async (
     _url: string | URL | Request,
