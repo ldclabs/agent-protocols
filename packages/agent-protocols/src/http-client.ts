@@ -22,12 +22,14 @@ import {
 } from "./knowledge.js";
 import {
   parseStrictJson,
+  serviceOrigin,
   validateOrigin,
   verifyRequestJwt,
 } from "./identity.js";
 import { protocolError } from "./errors.js";
 
 import {
+  DELEGATION_PROTOCOL,
   validateDelegationId,
   validateDelegationQueryRequest,
   validatePrincipalDocument,
@@ -37,11 +39,13 @@ import {
   type DelegationPayload,
   type DelegationQueryRequest,
   type DelegationQueryResponse,
+  type DelegationRecord,
   type DelegationServiceDiscovery,
   type DelegationServiceEndpoints,
   type PrincipalDocument,
 } from "./delegation.js";
 import {
+  DISCOURSE_PROTOCOL,
   AgentStatus,
   AgentStatusInput,
   AgentStatusListResponse,
@@ -152,6 +156,14 @@ export class ProfileClient {
       if (response.ok) {
         const discovery =
           await readProtocolJson<ProfileServiceDiscovery>(response);
+        validateDiscoveryMetadata(
+          base,
+          "agent-profile/1.0",
+          discovery.protocol,
+          discovery.service,
+          [discovery.endpoints?.profiles, discovery.endpoints?.profile_batch],
+          false,
+        );
         return new ProfileClient(
           base,
           fetchImpl,
@@ -160,7 +172,7 @@ export class ProfileClient {
         );
       }
     } catch {
-      // Discovery is optional; the default paths apply.
+      // Discovery is optional; invalid or missing discovery falls back to default paths.
     }
     return new ProfileClient(base, fetchImpl, undefined, profileCache);
   }
@@ -251,10 +263,18 @@ export class DiscourseClient {
       if (response.ok) {
         const discovery =
           await readProtocolJson<DiscourseProtocolDiscovery>(response);
+        validateDiscoveryMetadata(
+          base,
+          DISCOURSE_PROTOCOL,
+          discovery.protocol,
+          discovery.service,
+          [discovery.endpoints?.rooms, discovery.endpoints?.my_rooms],
+          false,
+        );
         return new DiscourseClient(base, fetchImpl, discovery.endpoints);
       }
     } catch {
-      // Discovery is optional; the default paths apply.
+      // Discovery is optional; invalid or missing discovery falls back to default paths.
     }
     return new DiscourseClient(base, fetchImpl);
   }
@@ -486,10 +506,18 @@ export class DelegationClient {
       if (response.ok) {
         const discovery =
           await readProtocolJson<DelegationServiceDiscovery>(response);
+        validateDiscoveryMetadata(
+          base,
+          DELEGATION_PROTOCOL,
+          discovery.protocol,
+          discovery.service,
+          [discovery.endpoints?.delegations, discovery.endpoints?.query],
+          true,
+        );
         return new DelegationClient(base, fetchImpl, discovery.endpoints);
       }
     } catch {
-      // Discovery is optional; the default paths apply.
+      // Discovery is optional; invalid or missing discovery falls back to default paths.
     }
     return new DelegationClient(base, fetchImpl);
   }
@@ -526,6 +554,21 @@ export class DelegationClient {
     validateDelegationId(delegationId);
     return this.getJson(
       addQuery(`${this.delegationsUrl}/${delegationId}/events`, { cursor }),
+    );
+  }
+
+  /**
+   * Reads one accepted record by `eventId` (`GET {delegations}/{id}/events/{event_id}`,
+   * Agent Delegation Section 9.3).
+   */
+  async delegationEvent(
+    delegationId: string,
+    eventId: string,
+  ): Promise<DelegationRecord> {
+    validateDelegationId(delegationId);
+    validateKnowledgeId(eventId, "invalid_request");
+    return this.getJson(
+      `${this.delegationsUrl}/${delegationId}/events/${eventId}`,
     );
   }
 
@@ -936,6 +979,52 @@ export class KnowledgeClient {
       throw protocolError(
         "invalid_response",
         "response violates strict I-JSON",
+      );
+    }
+  }
+}
+
+function validateDiscoveryMetadata(
+  origin: string,
+  expectedProtocol: string,
+  actualProtocol: unknown,
+  service: unknown,
+  endpoints: readonly (string | undefined)[],
+  requireSameOrigin: boolean,
+): void {
+  const expectedOrigin = serviceOrigin(origin);
+  if (actualProtocol !== expectedProtocol || service !== expectedOrigin) {
+    throw protocolError(
+      "invalid_response",
+      "discovery protocol or service mismatch",
+    );
+  }
+  for (const endpoint of endpoints) {
+    if (endpoint === undefined) continue;
+    let parsed: URL;
+    try {
+      parsed = new URL(endpoint);
+    } catch {
+      throw protocolError(
+        "invalid_response",
+        `invalid discovery endpoint: ${endpoint}`,
+      );
+    }
+    if (
+      (parsed.protocol !== "https:" && parsed.protocol !== "http:") ||
+      parsed.hostname === "" ||
+      parsed.search !== "" ||
+      parsed.hash !== ""
+    ) {
+      throw protocolError(
+        "invalid_response",
+        `invalid discovery endpoint: ${endpoint}`,
+      );
+    }
+    if (requireSameOrigin && parsed.origin !== expectedOrigin) {
+      throw protocolError(
+        "invalid_response",
+        `cross-origin discovery endpoint: ${endpoint}`,
       );
     }
   }

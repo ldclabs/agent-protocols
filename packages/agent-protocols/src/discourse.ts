@@ -1740,6 +1740,12 @@ export function verifyServerRecordChain(records: ArchiveRecord[]): void {
       if (record.pre_hash !== previous.hash) {
         throw protocolError("invalid_record_chain", "pre_hash mismatch");
       }
+      if (record.accepted_at < previous.accepted_at) {
+        throw protocolError(
+          "invalid_record_chain",
+          "accepted_at must be monotonically non-decreasing",
+        );
+      }
     } else if (record.seq !== 1) {
       throw protocolError("invalid_record_chain", "first seq must be 1");
     } else if (record.pre_hash !== null) {

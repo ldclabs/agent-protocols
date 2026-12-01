@@ -327,6 +327,7 @@ export const MAIL_SCHEMA = {
           type: "array",
           items: {
             type: "string",
+            minLength: 1,
           },
           uniqueItems: true,
         },

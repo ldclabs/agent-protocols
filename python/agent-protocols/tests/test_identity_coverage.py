@@ -223,6 +223,20 @@ class RequestJwtTests(unittest.TestCase):
         expired = signer.sign_request_jwt(create_request_jwt_claims(signer.agent_id(), binding, 1000, 300))
         with self.assertRaises(AgentProtocolError):
             verify_request_jwt(expired, audience=binding.audience, now_secs=5000)
+        # RFC 7519 Section 4.1.4: now == exp is expired.
+        with self.assertRaises(AgentProtocolError):
+            verify_request_jwt(expired, audience=binding.audience, now_secs=1300)
+
+        # Unsupported crit header must be rejected.
+        with self.assertRaisesRegex(AgentProtocolError, "crit"):
+            verify_request_jwt(
+                encode_token(
+                    {"alg": "EdDSA", "typ": "JWT", "kid": signer.agent_id(), "crit": ["ext"]},
+                    create_request_jwt_claims(signer.agent_id(), binding, 100, 300),
+                ),
+                audience=binding.audience,
+                now_secs=200,
+            )
 
         long_ttl = signer.sign_request_jwt(create_request_jwt_claims(signer.agent_id(), binding, 100, 400))
         with self.assertRaises(AgentProtocolError):

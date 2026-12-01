@@ -1054,6 +1054,9 @@ export function verifyRequestJwt(
   const claims = jwtSegment(parts[1]) as unknown as RequestJwtClaims;
   const signature = base64UrlDecode(parts[2]);
   const signingInput = `${parts[0]}.${parts[1]}`;
+  if (Object.prototype.hasOwnProperty.call(header, "crit")) {
+    throw protocolError("invalid_jwt_claim", "unsupported crit header");
+  }
   if (!Number.isSafeInteger(claims.iat) || !Number.isSafeInteger(claims.exp)) {
     throw protocolError("invalid_jwt_claim", "iat and exp must be integers");
   }
@@ -1091,7 +1094,7 @@ export function verifyRequestJwt(
   if (claims.exp <= claims.iat) {
     throw protocolError("invalid_jwt_claim", "exp must be greater than iat");
   }
-  if (claims.iat > nowSecs || claims.exp < nowSecs) {
+  if (claims.iat > nowSecs || claims.exp <= nowSecs) {
     throw protocolError(
       "invalid_jwt_claim",
       "iat/exp outside valid time window",

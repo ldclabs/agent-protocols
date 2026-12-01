@@ -18,7 +18,9 @@ use crate::discourse::{
 };
 use crate::error::Result;
 use crate::error::SdkError;
-use crate::identity::{AgentId, Envelope, ErrorResponse, ListResponse, MAX_NONCE_HEADER};
+use crate::identity::{
+    service_origin, AgentId, Envelope, ErrorResponse, ListResponse, MAX_NONCE_HEADER,
+};
 use crate::profile::{
     AgentProfile, ProfileBatchReadRequest, ProfileBatchReadResponse, ProfileCache,
     ProfileEventsResponse, ProfileServiceDiscovery, ProfileServiceEndpoints, ProfileUpdatePayload,
@@ -173,9 +175,26 @@ impl ProfileClient {
         let discovered: Result<ProfileServiceDiscovery> =
             send_json(inner.get(format!("{base}/.well-known/agent-profile"))).await;
         match discovered {
-            Ok(discovery) => Self::with_endpoints(inner, &discovery.endpoints),
-            // Discovery is optional; the default paths apply.
-            Err(_) => Self::with_client(base, inner),
+            Ok(discovery)
+                if validate_discovery_metadata(
+                    base,
+                    crate::profile::PROTOCOL,
+                    &discovery.protocol,
+                    &discovery.service,
+                    [
+                        Some(discovery.endpoints.profiles.as_str()),
+                        discovery.endpoints.profile_batch.as_deref(),
+                    ]
+                    .into_iter()
+                    .flatten(),
+                    false,
+                )
+                .is_ok() =>
+            {
+                Self::with_endpoints(inner, &discovery.endpoints)
+            }
+            // Discovery is optional; invalid or missing discovery falls back to default paths.
+            _ => Self::with_client(base, inner),
         }
     }
 
@@ -323,6 +342,16 @@ impl DiscourseClient {
         let base = origin.trim_end_matches('/');
         let discovery: DiscourseProtocolDiscovery =
             send_json(inner.get(format!("{base}/.well-known/agent-discourse"))).await?;
+        validate_discovery_metadata(
+            base,
+            crate::discourse::PROTOCOL,
+            &discovery.protocol,
+            &discovery.service,
+            ["rooms", "my_rooms"]
+                .into_iter()
+                .filter_map(|k| discovery.endpoints.get(k).map(String::as_str)),
+            false,
+        )?;
         Ok(Self::with_endpoints(base, inner, &discovery.endpoints))
     }
 
@@ -636,9 +665,26 @@ impl DelegationClient {
         let discovered: Result<DelegationServiceDiscovery> =
             send_json(inner.get(format!("{base}/.well-known/agent-delegation"))).await;
         match discovered {
-            Ok(discovery) => Self::with_endpoints(base, inner, &discovery.endpoints),
-            // Discovery is optional; the default paths apply.
-            Err(_) => Self::with_client(base, inner),
+            Ok(discovery)
+                if validate_discovery_metadata(
+                    base,
+                    crate::delegation::PROTOCOL,
+                    &discovery.protocol,
+                    &discovery.service,
+                    [
+                        discovery.endpoints.delegations.as_deref(),
+                        discovery.endpoints.query.as_deref(),
+                    ]
+                    .into_iter()
+                    .flatten(),
+                    true,
+                )
+                .is_ok() =>
+            {
+                Self::with_endpoints(base, inner, &discovery.endpoints)
+            }
+            // Discovery is optional; invalid or missing discovery falls back to default paths.
+            _ => Self::with_client(base, inner),
         }
     }
 
@@ -722,6 +768,22 @@ impl DelegationClient {
             &pairs,
         );
         send_json(self.inner.get(url)).await
+    }
+
+    /// Reads one accepted record by `event_id` (`GET {delegations}/{id}/events/{event_id}`,
+    /// Agent Delegation Section 9.3).
+    pub async fn delegation_event(
+        &self,
+        delegation_id: &str,
+        event_id: &str,
+    ) -> Result<DelegationRecord> {
+        validate_delegation_id(delegation_id)?;
+        validate_event_id(event_id)?;
+        send_json(self.inner.get(format!(
+            "{}/{delegation_id}/events/{event_id}",
+            self.delegations_url
+        )))
+        .await
     }
 
     /// Every accepted record of a credential, following `next_cursor`.
@@ -1098,6 +1160,54 @@ impl KnowledgeClient {
         crate::knowledge::validate_knowledge_search_response(&response, request, &self.origin)?;
         Ok(response)
     }
+}
+
+fn validate_discovery_metadata<'a>(
+    origin: &str,
+    expected_protocol: &str,
+    actual_protocol: &str,
+    service: &str,
+    endpoints: impl IntoIterator<Item = &'a str>,
+    require_same_origin: bool,
+) -> Result<()> {
+    let expected_origin = service_origin(origin)?;
+    if actual_protocol != expected_protocol || service != expected_origin {
+        return Err(SdkError::InvalidPayload(
+            "discovery protocol or service mismatch".into(),
+        ));
+    }
+    for endpoint in endpoints {
+        let parsed = url::Url::parse(endpoint).map_err(|_| {
+            SdkError::InvalidPayload(format!("invalid discovery endpoint: {endpoint}"))
+        })?;
+        if (parsed.scheme() != "https" && parsed.scheme() != "http")
+            || parsed.host_str().is_none()
+            || parsed.query().is_some()
+            || parsed.fragment().is_some()
+        {
+            return Err(SdkError::InvalidPayload(format!(
+                "invalid discovery endpoint: {endpoint}"
+            )));
+        }
+        if require_same_origin && parsed.origin().ascii_serialization() != expected_origin {
+            return Err(SdkError::InvalidPayload(format!(
+                "cross-origin discovery endpoint: {endpoint}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_event_id(event_id: &str) -> Result<()> {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine;
+    let decoded = URL_SAFE_NO_PAD
+        .decode(event_id)
+        .map_err(|_| SdkError::protocol("invalid_request", "invalid event id"))?;
+    if decoded.len() != 32 {
+        return Err(SdkError::protocol("invalid_request", "invalid event id"));
+    }
+    Ok(())
 }
 
 /// Agent Mail transport with anonymous delivery and owner-authorized reads.

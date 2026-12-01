@@ -283,6 +283,22 @@ class DelegationClientTests(unittest.TestCase):
         client.delegation("del_1")
         self.assertEqual(session.calls[1][1], "https://api.example.com/v1/delegations/del_1")
 
+        # Cross-origin discovery endpoints fall back to default paths; single-event read validates event_id.
+        cross = FakeSession([
+            FakeResponse({
+                "protocol": "agent-delegation/1.0",
+                "service": "https://api.example.com",
+                "endpoints": {"delegations": "https://evil.example/d", "query": "https://evil.example/q"},
+            }),
+            FakeResponse({"envelope": {}, "accepted_at": 1}),
+        ])
+        safe = DelegationClient.discover("https://api.example.com", session=cross)
+        event_id = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        safe.delegation_event("del_1", event_id)
+        self.assertEqual(cross.calls[1][1], f"https://api.example.com/v1/delegations/del_1/events/{event_id}")
+        with self.assertRaises(Exception):
+            safe.delegation_event("del_1", "../bad")
+
     def test_enumeration_requires_a_jwt_and_queries_the_principal_endpoint(self):
         session = FakeSession([FakeResponse({"result": []}), FakeResponse({"result": []})])
         client = DelegationClient("https://api.al.ink/", session=session)

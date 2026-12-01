@@ -668,7 +668,9 @@ export const KNOWLEDGE_SCHEMA = {
               "$ref": "#/$defs/endpointUrl"
             }
           },
-          "additionalProperties": true
+          "additionalProperties": {
+            "$ref": "#/$defs/endpointUrl"
+          }
         },
         "features": {
           "type": "array",

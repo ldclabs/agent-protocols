@@ -649,8 +649,7 @@
           "uniqueItems": true
         },
         "max_speakers": {
-          "type": "integer",
-          "minimum": 1
+          "$ref": "#/$defs/safeInteger"
         },
         "extra": {
           "$ref": "#/$defs/extra"
@@ -712,12 +711,10 @@
           ]
         },
         "rate_hint": {
-          "type": "integer",
-          "minimum": 1
+          "$ref": "#/$defs/safeInteger"
         },
         "max_payload_hint": {
-          "type": "integer",
-          "minimum": 1
+          "$ref": "#/$defs/safeInteger"
         },
         "extra": {
           "$ref": "#/$defs/extra"
@@ -787,7 +784,7 @@
     "typeOverrides": {
       "type": "object",
       "propertyNames": {
-        "pattern": "^[a-z0-9][a-z0-9_-]*(\\.[a-z0-9][a-z0-9_-]*)+$"
+        "$ref": "#/$defs/customEventTypeName"
       },
       "additionalProperties": {
         "type": "object",
@@ -812,12 +809,10 @@
             ]
           },
           "rate_hint": {
-            "type": "integer",
-            "minimum": 1
+            "$ref": "#/$defs/safeInteger"
           },
           "max_payload_hint": {
-            "type": "integer",
-            "minimum": 1
+            "$ref": "#/$defs/safeInteger"
           }
         },
         "additionalProperties": false
@@ -1002,8 +997,7 @@
           "$ref": "#/$defs/roomId"
         },
         "seq": {
-          "type": "integer",
-          "minimum": 1
+          "$ref": "#/$defs/safeInteger"
         },
         "pre_hash": {
           "anyOf": [
@@ -1049,7 +1043,14 @@
           "const": true
         },
         "type": {
-          "$ref": "#/$defs/eventTypeName"
+          "oneOf": [
+            {
+              "const": "message.create"
+            },
+            {
+              "$ref": "#/$defs/customEventTypeName"
+            }
+          ]
         }
       },
       "additionalProperties": false

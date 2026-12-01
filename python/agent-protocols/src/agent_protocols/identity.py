@@ -618,6 +618,8 @@ def verify_request_jwt(token: str, *, audience: str, now_secs: int | None = None
     claims = _jwt_segment(parts[1])
     signature = _base64url_decode(parts[2])
     signing_input = f"{parts[0]}.{parts[1]}".encode()
+    if "crit" in header:
+        raise AgentProtocolError("invalid_jwt_claim", "unsupported crit header")
     if any(type(claims.get(name)) is not int for name in ("iat", "exp")):
         raise AgentProtocolError("invalid_jwt_claim", "iat and exp must be integers")
 
@@ -637,7 +639,7 @@ def verify_request_jwt(token: str, *, audience: str, now_secs: int | None = None
     now = now_secs if now_secs is not None else unix_secs()
     if claims["exp"] <= claims["iat"]:
         raise AgentProtocolError("invalid_jwt_claim", "exp must be greater than iat")
-    if claims["iat"] > now or claims["exp"] < now:
+    if claims["iat"] > now or claims["exp"] <= now:
         raise AgentProtocolError("invalid_jwt_claim", "iat/exp outside valid time window")
     if claims["exp"] - claims["iat"] > max_ttl_secs:
         raise AgentProtocolError("invalid_jwt_claim", "JWT ttl exceeds maximum")

@@ -1048,6 +1048,11 @@ def verify_server_record_chain(records: list[dict[str, Any]]) -> None:
                 raise AgentProtocolError("invalid_record_chain", "seq must increase by 1")
             if record.get("pre_hash") != previous["hash"]:
                 raise AgentProtocolError("invalid_record_chain", "pre_hash mismatch")
+            if record["accepted_at"] < previous["accepted_at"]:
+                raise AgentProtocolError(
+                    "invalid_record_chain",
+                    "accepted_at must be monotonically non-decreasing",
+                )
         previous = record
 
 

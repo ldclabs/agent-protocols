@@ -1053,6 +1053,20 @@ impl RequestAuthContext {
     }
 }
 
+fn jwt_segment(part: &str) -> Result<Value> {
+    let bytes = URL_SAFE_NO_PAD.decode(part)?;
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|_| SdkError::InvalidJwt("JWT segment is not valid UTF-8".into()))?;
+    let value = parse_strict_json(text)
+        .map_err(|_| SdkError::InvalidJwt("JWT segment is not strict JSON".into()))?;
+    if !value.is_object() {
+        return Err(SdkError::InvalidJwt(
+            "JWT segment must be a JSON object".into(),
+        ));
+    }
+    Ok(value)
+}
+
 pub fn verify_request_jwt(token: &str, context: &RequestAuthContext) -> Result<RequestJwtClaims> {
     let parts: Vec<&str> = token.split('.').collect();
     if parts.len() != 3 {
@@ -1061,8 +1075,13 @@ pub fn verify_request_jwt(token: &str, context: &RequestAuthContext) -> Result<R
         ));
     }
 
-    let header: RequestJwtHeader = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[0])?)?;
-    let claims: RequestJwtClaims = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[1])?)?;
+    let header_value = jwt_segment(parts[0])?;
+    if header_value.get("crit").is_some() {
+        return Err(SdkError::InvalidJwtClaim("crit"));
+    }
+    let claims_value = jwt_segment(parts[1])?;
+    let header: RequestJwtHeader = serde_json::from_value(header_value)?;
+    let claims: RequestJwtClaims = serde_json::from_value(claims_value)?;
     let signature_bytes = URL_SAFE_NO_PAD.decode(parts[2])?;
     let signature_bytes: [u8; 64] = signature_bytes
         .try_into()
@@ -1092,7 +1111,7 @@ pub fn verify_request_jwt(token: &str, context: &RequestAuthContext) -> Result<R
     if claims.exp <= claims.iat {
         return Err(SdkError::InvalidJwtClaim("exp/iat"));
     }
-    if claims.iat > context.now_secs || claims.exp < context.now_secs {
+    if claims.iat > context.now_secs || claims.exp <= context.now_secs {
         return Err(SdkError::InvalidJwtClaim("iat/exp"));
     }
     if claims.exp - claims.iat > context.max_ttl_secs {
@@ -1891,6 +1910,60 @@ mod tests {
         assert!(matches!(
             verify_request_jwt(&expired, &later),
             Err(SdkError::InvalidJwtClaim("iat/exp"))
+        ));
+        // RFC 7519 Section 4.1.4: now == exp is expired.
+        let at_expiry = RequestAuthContext {
+            audience: "https://api.example.com".to_owned(),
+            now_secs: 1300,
+            max_ttl_secs: 300,
+        };
+        assert!(matches!(
+            verify_request_jwt(&expired, &at_expiry),
+            Err(SdkError::InvalidJwtClaim("iat/exp"))
+        ));
+
+        // Duplicate keys in JWT header/claims and unsupported crit headers are rejected.
+        let dup_header = URL_SAFE_NO_PAD.encode(format!(
+            r#"{{"alg":"EdDSA","alg":"EdDSA","typ":"JWT","kid":"{}"}}"#,
+            signer.agent_id()
+        ));
+        let ok_claims = URL_SAFE_NO_PAD.encode(
+            serde_json::to_vec(&RequestJwtClaims::new(
+                signer.agent_id(),
+                RequestBinding::new("https://api.example.com"),
+                100,
+                300,
+            ))
+            .unwrap(),
+        );
+        let dup_sig = URL_SAFE_NO_PAD.encode(
+            signer
+                .signing_key
+                .sign(format!("{dup_header}.{ok_claims}").as_bytes())
+                .to_bytes(),
+        );
+        let ok_ctx = RequestAuthContext {
+            audience: "https://api.example.com".to_owned(),
+            now_secs: 200,
+            max_ttl_secs: 300,
+        };
+        assert!(
+            verify_request_jwt(&format!("{dup_header}.{ok_claims}.{dup_sig}"), &ok_ctx).is_err()
+        );
+
+        let crit_header = URL_SAFE_NO_PAD.encode(format!(
+            r#"{{"alg":"EdDSA","typ":"JWT","kid":"{}","crit":["ext"]}}"#,
+            signer.agent_id()
+        ));
+        let crit_sig = URL_SAFE_NO_PAD.encode(
+            signer
+                .signing_key
+                .sign(format!("{crit_header}.{ok_claims}").as_bytes())
+                .to_bytes(),
+        );
+        assert!(matches!(
+            verify_request_jwt(&format!("{crit_header}.{ok_claims}.{crit_sig}"), &ok_ctx),
+            Err(SdkError::InvalidJwtClaim("crit"))
         ));
 
         let long_ttl = signer

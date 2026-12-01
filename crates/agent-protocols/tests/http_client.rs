@@ -815,14 +815,27 @@ fn delegation_client_prefers_discovered_endpoints_and_pages_history() {
 #[test]
 fn delegation_discovery_falls_back_to_default_paths() {
     let server = MockServer::start();
+    let base = server.base_url.clone();
     server.enqueue(404, r#"{"error":{"code":"not_found","message":"none"}}"#);
     server.enqueue(200, r#"{"result":[]}"#);
+    // Cross-origin endpoints or mismatched service fall back to default paths.
+    server.enqueue(
+        200,
+        format!(
+            r#"{{"protocol":"agent-delegation/1.0","service":"{base}","endpoints":{{"delegations":"https://evil.example/d","query":"https://evil.example/q"}}}}"#
+        ),
+    );
+    server.enqueue(200, r#"{"result":[]}"#);
     block_on(async {
-        let client =
-            DelegationClient::discover_with_client(&server.base_url, no_proxy_client()).await;
+        let client = DelegationClient::discover_with_client(&base, no_proxy_client()).await;
         client.delegation_events("del_1", None).await.unwrap();
+        let safe = DelegationClient::discover_with_client(&base, no_proxy_client()).await;
+        safe.delegation_events("del_1", None).await.unwrap();
+        // Single accepted-record lookup validates event_id before leaving the client.
+        assert!(safe.delegation_event("del_1", "../bad").await.is_err());
     });
     assert_eq!(server.requests()[1].path, "/v1/delegations/del_1/events");
+    assert_eq!(server.requests()[3].path, "/v1/delegations/del_1/events");
 }
 
 #[test]

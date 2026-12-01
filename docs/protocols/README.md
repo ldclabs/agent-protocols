@@ -30,9 +30,7 @@ For an integration, read Identity first — it also defines the HTTP conventions
 
 Test vectors are normative: an implementation that disagrees with a vector does not conform. A protocol identifier alone does not demonstrate conformance to the latest draft.
 
-Agent Knowledge has native Rust, TypeScript, and Python SDK modules with validation, in-memory state and retrieval, and HTTP clients. Their tests run the shared vectors. SDK support does not supply a hosted service, disciplinary validator, or ranking engine; the local MCP connector exposes the Knowledge tools.
-
-Agent Mail has native Rust, TypeScript, and Python SDK modules for signed packets, sender-bound HPKE encryption, admission policy, card and key lifecycle, in-memory recipient and relay state, and HTTP clients. Their tests run the shared Mail vectors and exchange freshly encrypted packets across languages. Applications supply durable storage and operating policy; the local MCP connector exposes the Mail tools.
+All six protocols have native Rust, TypeScript, and Python SDK modules covering validation, envelope signing and verification, protocol helpers, and HTTP clients; their tests run the shared normative vectors. Agent Knowledge additionally ships in-memory state and retrieval (without a hosted service, disciplinary validator, or ranking engine). Agent Mail additionally ships sender-bound HPKE encryption, admission policy, card and key lifecycle, in-memory recipient and relay state, and cross-language interop tests (applications supply durable storage and operating policy). The local MCP connector exposes tools across the protocols it adapts.
 
 ## Versioning
 

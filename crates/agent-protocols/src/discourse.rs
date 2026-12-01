@@ -1994,16 +1994,22 @@ where
         check_link(
             record.seq,
             record.pre_hash.as_deref(),
-            previous.map(|p| (p.seq, p.hash.as_str())),
+            record.accepted_at,
+            previous.map(|p| (p.seq, p.hash.as_str(), p.accepted_at)),
         )?;
         previous = Some(record);
     }
     Ok(())
 }
 
-fn check_link(seq: u64, pre_hash: Option<&str>, previous: Option<(u64, &str)>) -> Result<()> {
+fn check_link(
+    seq: u64,
+    pre_hash: Option<&str>,
+    accepted_at: i64,
+    previous: Option<(u64, &str, i64)>,
+) -> Result<()> {
     match previous {
-        Some((previous_seq, previous_hash)) => {
+        Some((previous_seq, previous_hash, previous_accepted_at)) => {
             if seq != previous_seq + 1 {
                 return Err(SdkError::InvalidPayload(
                     "seq must increase by 1".to_owned(),
@@ -2011,6 +2017,11 @@ fn check_link(seq: u64, pre_hash: Option<&str>, previous: Option<(u64, &str)>) -
             }
             if pre_hash != Some(previous_hash) {
                 return Err(SdkError::InvalidPayload("pre_hash mismatch".to_owned()));
+            }
+            if accepted_at < previous_accepted_at {
+                return Err(SdkError::InvalidPayload(
+                    "accepted_at must be monotonically non-decreasing".to_owned(),
+                ));
             }
         }
         None if seq != 1 => {
@@ -2034,7 +2045,8 @@ pub fn verify_archive_chain(records: &[ArchiveRecord]) -> Result<()> {
         check_link(
             record.seq(),
             record.pre_hash(),
-            previous.map(|p| (p.seq(), p.hash())),
+            record.accepted_at(),
+            previous.map(|p| (p.seq(), p.hash(), p.accepted_at())),
         )?;
         previous = Some(record);
     }
@@ -3002,6 +3014,15 @@ mod tests {
         let first_value: ServerRecord =
             serde_json::from_value(serde_json::to_value(&first).unwrap()).unwrap();
         verify_server_record_chain(&[first_value.clone(), second.clone()]).unwrap();
+        let backdated = build_server_record(
+            "room123",
+            2,
+            Some(first.hash.clone()),
+            109,
+            message(&author, "room123", 1, &first.hash, 2),
+        )
+        .unwrap();
+        assert!(verify_server_record_chain(&[first_value.clone(), backdated]).is_err());
         assert!(verify_server_record_chain(std::slice::from_ref(&second)).is_err());
         let redacted = redact_server_record(&second).unwrap();
         assert_eq!(redacted.envelope.kind, event_type::MESSAGE_CREATE);

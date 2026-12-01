@@ -402,6 +402,32 @@ test("DelegationClient.discover prefers the discovery endpoints and pages events
     makeFetch([{ ok: false, status: 404, body: "no" }]).fetchImpl,
   );
   assert.ok(fallback instanceof DelegationClient);
+
+  // Cross-origin discovery endpoints fall back to default paths; single-event read validates eventId.
+  const cross = makeFetch([
+    {
+      body: {
+        protocol: "agent-delegation/1.0",
+        service: "https://svc.example",
+        endpoints: {
+          delegations: "https://evil.example/d",
+          query: "https://evil.example/q",
+        },
+      },
+    },
+    { body: { envelope: {}, accepted_at: 1 } },
+  ]);
+  const safe = await DelegationClient.discover(
+    "https://svc.example",
+    cross.fetchImpl,
+  );
+  const validEventId = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+  await safe.delegationEvent("del", validEventId);
+  assert.equal(
+    cross.calls[1].url,
+    `https://svc.example/v1/delegations/del/events/${validEventId}`,
+  );
+  await assert.rejects(() => safe.delegationEvent("del", "../bad"));
 });
 
 test("delegation enumeration requires a request JWT and queries the principal's endpoint", async () => {

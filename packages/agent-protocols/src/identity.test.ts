@@ -412,6 +412,24 @@ test("verifyRequestJwt enforces audience and time window", () => {
     () => verifyRequestJwt(expired, { ...binding, nowSecs: 5000 }),
     /time window/,
   );
+  // RFC 7519 Section 4.1.4: now === exp is expired.
+  assert.throws(
+    () => verifyRequestJwt(expired, { ...binding, nowSecs: 1300 }),
+    /time window/,
+  );
+
+  // Unsupported crit header must be rejected.
+  assert.throws(
+    () =>
+      verifyRequestJwt(
+        encodeToken(
+          { alg: "EdDSA", typ: "JWT", kid: signer.agentId(), crit: ["ext"] },
+          createRequestJwtClaims(signer.agentId(), binding, 100, 300),
+        ),
+        { ...binding, nowSecs: 200 },
+      ),
+    /crit/,
+  );
 
   const longTtl = signer.signRequestJwt(
     createRequestJwtClaims(signer.agentId(), binding, 100, 400),

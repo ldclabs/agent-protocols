@@ -338,11 +338,12 @@
           "items": {
             "$ref": "#/$defs/profileDocument"
           }
-        },
-        "next_cursor": {
-          "type": "string",
-          "minLength": 1
         }
+      },
+      "not": {
+        "required": [
+          "next_cursor"
+        ]
       },
       "additionalProperties": true
     },

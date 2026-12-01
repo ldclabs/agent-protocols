@@ -511,6 +511,11 @@ test("builds, redacts, and verifies server record chains and archives", () => {
   );
 
   // Redaction keeps the chain: the record hash commits to the envelope hash.
+  const backdated = buildServerRecord("room123", 2, record1.hash, 99, envelope2);
+  assert.throws(
+    () => verifyServerRecordChain([record1, backdated]),
+    /monotonically non-decreasing/,
+  );
   const redacted = redactServerRecord(record2);
   assert.deepEqual(redacted.envelope, { hash: envelope2.hash, redacted: true, type: eventType.MESSAGE_CREATE });
   verifyServerRecordChain([record1, redacted]);

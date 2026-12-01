@@ -381,6 +381,9 @@ def test_builds_redacts_and_verifies_record_chains():
     second = d.build_server_record("room123", 2, first["hash"], 130, message(author, "room123", 1, first["hash"], 2))
     assert "accepted_at" in first and "received_at" not in first
     d.verify_server_record_chain([first, second])
+    backdated = d.build_server_record("room123", 2, first["hash"], 109, message(author, "room123", 1, first["hash"], 2))
+    with pytest.raises(AgentProtocolError):
+        d.verify_server_record_chain([first, backdated])
     with pytest.raises(AgentProtocolError):
         d.verify_server_record_chain([second])
     redacted = d.redact_server_record(second)
