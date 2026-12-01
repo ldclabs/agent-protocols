@@ -1,7 +1,14 @@
 /** Same-origin Mail HTTP client. Packet delivery is sender-signed; read/delete require owner-bound JWTs. */
 import { parseStrictJson, validateOrigin } from "./identity.js";
 import { protocolError } from "./errors.js";
-import { HttpResponseError, type FetchLike } from "./http-client.js";
+import {
+  DEFAULT_HTTP_TIMEOUT_MS,
+  HttpResponseError,
+  MAX_DISCOVERY_DOCUMENT_BYTES,
+  readBoundedBytes,
+  validatePublicHttpsUrl,
+  type FetchLike,
+} from "./http-client.js";
 import {
   MAIL_MAX_PACKET_BYTES,
   MailCardCache,
@@ -26,11 +33,14 @@ import {
 export interface MailClientOptions {
   fetch?: FetchLike;
   clock?: () => number;
+  timeoutMs?: number;
   maxResponseBytes?: number;
   /** Reuse and persist this cache across relays and client restarts. */
   cardCache?: MailCardCache;
   /** Apply DNS/private-network policy in the supplied fetch transport too. */
   allowUrl?: (url: string) => boolean | Promise<boolean>;
+  /** Rejects local/special-use hostnames and non-public IP literals. */
+  publicNetworkOnly?: boolean;
 }
 /** Client for one relay origin (a card route). Paths are fixed at `/v1/mailboxes`. */
 export class MailClient {
@@ -38,15 +48,20 @@ export class MailClient {
   private readonly fetchImpl: FetchLike;
   private readonly base: string;
   private readonly clock: () => number;
+  private readonly timeoutMs: number;
   private readonly maxResponseBytes: number;
   constructor(
     readonly service: string,
     private readonly options: MailClientOptions = {},
   ) {
     validateOrigin(service);
+    if (options.publicNetworkOnly) validatePublicHttpsUrl(service);
     this.cardCache = options.cardCache ?? new MailCardCache();
     this.fetchImpl = options.fetch ?? fetch;
     this.clock = options.clock ?? Date.now;
+    this.timeoutMs = options.timeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS;
+    if (!Number.isSafeInteger(this.timeoutMs) || this.timeoutMs < 1)
+      throw protocolError("invalid_request", "invalid timeout");
     this.maxResponseBytes =
       options.maxResponseBytes ?? 128 * MAIL_MAX_PACKET_BYTES;
     if (
@@ -62,6 +77,9 @@ export class MailClient {
       this.service + "/.well-known/agent-mail",
       "GET",
       200,
+      undefined,
+      undefined,
+      Math.min(this.maxResponseBytes, MAX_DISCOVERY_DOCUMENT_BYTES),
     );
     validateMailDiscovery(d, this.service);
     return d;
@@ -188,6 +206,7 @@ export class MailClient {
     status: number,
     body?: unknown,
     jwt?: string,
+    maxBytes = this.maxResponseBytes,
   ): Promise<unknown> {
     const target = new URL(url);
     if (
@@ -197,6 +216,7 @@ export class MailClient {
       target.hash
     )
       throw protocolError("invalid_request", "unsafe Mail URL");
+    if (this.options.publicNetworkOnly) validatePublicHttpsUrl(url);
     if (this.options.allowUrl && !(await this.options.allowUrl(url)))
       throw protocolError(
         "permission_denied",
@@ -207,6 +227,7 @@ export class MailClient {
       redirect: "error",
       credentials: "omit",
       referrerPolicy: "no-referrer",
+      signal: AbortSignal.timeout(this.timeoutMs),
       headers: {
         accept: "application/json",
         ...(body === undefined ? {} : { "content-type": "application/json" }),
@@ -225,39 +246,7 @@ export class MailClient {
         "invalid_response",
         "redirect or response URL mismatch",
       );
-    const declared = response.headers.get("content-length");
-    if (declared !== null && Number(declared) > this.maxResponseBytes)
-      throw protocolError("payload_too_large", "response too large");
-    const reader = response.body?.getReader();
-    let bytes: Uint8Array;
-    if (reader) {
-      const chunks: Uint8Array[] = [];
-      let count = 0;
-      try {
-        for (;;) {
-          const r = await reader.read();
-          if (r.done) break;
-          count += r.value.length;
-          if (count > this.maxResponseBytes) {
-            await reader.cancel();
-            throw protocolError("payload_too_large", "response too large");
-          }
-          chunks.push(r.value);
-        }
-      } finally {
-        reader.releaseLock();
-      }
-      bytes = new Uint8Array(count);
-      let at = 0;
-      for (const c of chunks) {
-        bytes.set(c, at);
-        at += c.length;
-      }
-    } else {
-      bytes = new Uint8Array(await response.arrayBuffer());
-      if (bytes.length > this.maxResponseBytes)
-        throw protocolError("payload_too_large", "response too large");
-    }
+    const bytes = await readBoundedBytes(response, maxBytes);
     let text: string;
     try {
       text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(

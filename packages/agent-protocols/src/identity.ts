@@ -1196,3 +1196,26 @@ function validEventHashBytes(eventHash: Uint8Array): Uint8Array {
   }
   return eventHash;
 }
+
+/**
+ * Validates the shared `ListResponse` invariants (Agent Identity Section 8.2):
+ * `result` must be an array, `next_cursor` (when present) must be a non-empty
+ * string, and an empty `result` page must not carry `next_cursor`.
+ */
+export function validateListResponse<T>(response: ListResponse<T>): void {
+  if (
+    typeof response !== "object" ||
+    response === null ||
+    !Array.isArray(response.result)
+  ) {
+    throw protocolError("invalid_response", "list response requires a result array");
+  }
+  if (response.next_cursor !== undefined) {
+    if (typeof response.next_cursor !== "string" || response.next_cursor === "") {
+      throw protocolError("invalid_response", "next_cursor must be a non-empty string");
+    }
+    if (response.result.length === 0) {
+      throw protocolError("invalid_response", "empty list page must not carry next_cursor");
+    }
+  }
+}

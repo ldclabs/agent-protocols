@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import threading
 from typing import Any
 from urllib.parse import urlparse
 
@@ -172,24 +173,36 @@ def latest_profile_update(envelopes: list[Envelope]) -> Envelope | None:
 class ProfileCache:
     """Verified latest updates across services. Persist snapshots; first contact proves no global freshness."""
     def __init__(self, snapshot: dict[str, Any] | None = None):
+        self._lock = threading.RLock()
         self._profiles: dict[AgentId, Envelope] = {}
         if snapshot is not None:
-            if snapshot.get('version') != 1 or not isinstance(snapshot.get('profiles'), list):
+            if not isinstance(snapshot, dict) or snapshot.get('version') != 1 or not isinstance(snapshot.get('profiles'), list):
                 raise AgentProtocolError('invalid_request', 'invalid profile cache snapshot')
-            for envelope in snapshot['profiles']: self.observe(envelope, envelope['event']['actor'])
+            for envelope in snapshot['profiles']:
+                if not isinstance(envelope, dict) or not isinstance(envelope.get('event'), dict):
+                    raise AgentProtocolError('invalid_request', 'invalid profile cache snapshot')
+                self.observe(envelope, envelope['event'].get('actor'))
+
+    @classmethod
+    def from_snapshot(cls, snapshot: dict[str, Any]) -> "ProfileCache":
+        return cls(snapshot)
 
     def observe(self, envelope: Envelope, owner: AgentId) -> Envelope:
         validate_profile_update(envelope)
         if envelope['event']['actor'] != owner:
             raise AgentProtocolError('invalid_actor', 'profile response owner mismatch')
-        old = self._profiles.get(owner)
-        if old and old['hash'] != envelope['hash'] and envelope['event']['nonce'] <= old['event']['nonce']:
-            raise AgentProtocolError('stale_profile', 'profile is older than or conflicts with the pinned update')
-        self._profiles[owner] = copy.deepcopy(envelope)
-        return copy.deepcopy(envelope)
+        cloned = copy.deepcopy(envelope)
+        with self._lock:
+            old = self._profiles.get(owner)
+            if old and old['hash'] != cloned['hash'] and cloned['event']['nonce'] <= old['event']['nonce']:
+                raise AgentProtocolError('stale_profile', 'profile is older than or conflicts with the pinned update')
+            self._profiles[owner] = cloned
+        return copy.deepcopy(cloned)
 
     def get(self, owner: AgentId) -> Envelope | None:
-        return copy.deepcopy(self._profiles.get(owner))
+        with self._lock:
+            return copy.deepcopy(self._profiles.get(owner))
 
     def snapshot(self) -> dict[str, Any]:
-        return {'version':1, 'profiles':[copy.deepcopy(value) for _, value in sorted(self._profiles.items())]}
+        with self._lock:
+            return {'version': 1, 'profiles': [copy.deepcopy(value) for _, value in sorted(self._profiles.items())]}

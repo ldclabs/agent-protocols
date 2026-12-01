@@ -870,7 +870,7 @@ export function validateTypeDef(def: TypeDef): void {
     throw protocolError("invalid_event", `invalid type status: ${def.status}`);
   }
   for (const hint of [def.rate_hint, def.max_payload_hint]) {
-    if (hint !== undefined && (!Number.isInteger(hint) || hint < 1)) {
+    if (hint !== undefined && (!Number.isSafeInteger(hint) || hint < 1)) {
       throw protocolError(
         "invalid_event",
         "type definition hints must be positive integers",
@@ -1021,7 +1021,7 @@ export function validatePackImport(declaration: PackImport): void {
         );
       }
       for (const hint of [override.rate_hint, override.max_payload_hint]) {
-        if (hint !== undefined && (!Number.isInteger(hint) || hint < 1)) {
+        if (hint !== undefined && (!Number.isSafeInteger(hint) || hint < 1)) {
           throw protocolError(
             "invalid_event",
             "type override hints must be positive integers",
@@ -1425,6 +1425,7 @@ export function validateRoomCreatePayload(payload: RoomCreatePayload): void {
   ) {
     throw protocolError("invalid_event", "start_time must be before end_time");
   }
+  validateRoomTags(payload.tags);
   validateRoomPolicy(payload.policy);
   validateRoomVisibilityPolicy(payload.visibility, payload.policy);
   if (payload.types !== undefined && !Array.isArray(payload.types)) {
@@ -1614,7 +1615,25 @@ export function validateRoomUpdatePayload(payload: RoomUpdatePayload): void {
   ) {
     throw protocolError("invalid_event", "start_time must be before end_time");
   }
+  validateRoomTags(payload.tags);
   validateRoomPolicy(payload.policy);
+}
+
+function validateRoomTags(tags: string[] | undefined): void {
+  if (tags === undefined) return;
+  if (!Array.isArray(tags)) {
+    throw protocolError("invalid_event", "room tags must be an array");
+  }
+  const seen = new Set<string>();
+  for (const tag of tags) {
+    if (typeof tag !== "string" || isBlank(tag)) {
+      throw protocolError("invalid_event", "room tags must be non-empty strings");
+    }
+    if (seen.has(tag)) {
+      throw protocolError("invalid_event", "room tags must be unique");
+    }
+    seen.add(tag);
+  }
 }
 
 /**
@@ -1647,6 +1666,7 @@ export function validateRoomMemberRemovePayload(
 /** The effective set of type definitions active in a room. */
 export class TypeRegistry {
   private readonly types = new Map<string, TypeDef>();
+  private readonly validators = new Map<string, Validator>();
 
   /**
    * Materializes a registry from the `room.create` declarations, resolving
@@ -1685,9 +1705,14 @@ export class TypeRegistry {
     if (isPackImport(declaration)) {
       const staged = new TypeRegistry();
       for (const [name, def] of this.types) staged.types.set(name, def);
+      for (const [name, validator] of this.validators)
+        staged.validators.set(name, validator);
       const names = staged.import(declaration, packs);
       this.types.clear();
+      this.validators.clear();
       for (const [name, def] of staged.types) this.types.set(name, def);
+      for (const [name, validator] of staged.validators)
+        this.validators.set(name, validator);
       return names;
     }
     if (isTypeDef(declaration)) {
@@ -1709,7 +1734,9 @@ export class TypeRegistry {
         `type ${def.type} cannot change kind from ${existing.kind} to ${def.kind}`,
       );
     }
+    const validator = compileSchema(def.schema);
     this.types.set(def.type, def);
+    this.validators.set(def.type, validator);
   }
 
   private import(
@@ -1789,7 +1816,7 @@ export class TypeRegistry {
     if ((def.status ?? "active") === "disabled") {
       throw protocolError("type_disabled", type);
     }
-    const validator = compileSchema(def.schema);
+    const validator = this.validators.get(type) ?? compileSchema(def.schema);
     const result = validator.validate(payload);
     if (!result.valid) {
       const detail = result.errors
@@ -1814,10 +1841,40 @@ export function validateEventAgainstRegistry(
   registry.validatePayload(type, payload);
 }
 
+const SCHEMA_VALIDATOR_OBJECT_CACHE = new WeakMap<
+  Record<string, unknown>,
+  Validator
+>();
+const SCHEMA_VALIDATOR_KEY_CACHE = new Map<string, Validator>();
+const MAX_CACHED_SCHEMA_VALIDATORS = 512;
+
 function compileSchema(schema: Record<string, unknown>): Validator {
+  const byIdentity = SCHEMA_VALIDATOR_OBJECT_CACHE.get(schema);
+  if (byIdentity) return byIdentity;
+  const canonicalKey = canonicalize(schema);
+  if (canonicalKey !== undefined) {
+    const byKey = SCHEMA_VALIDATOR_KEY_CACHE.get(canonicalKey);
+    if (byKey) {
+      SCHEMA_VALIDATOR_OBJECT_CACHE.set(schema, byKey);
+      return byKey;
+    }
+  }
   try {
     // Annotation keywords are never asserted (Section 12.3.1).
-    return new Validator(stripAnnotations(schema) as Schema, "2020-12", false);
+    const compiled = new Validator(
+      stripAnnotations(schema) as Schema,
+      "2020-12",
+      false,
+    );
+    SCHEMA_VALIDATOR_OBJECT_CACHE.set(schema, compiled);
+    if (canonicalKey !== undefined) {
+      if (SCHEMA_VALIDATOR_KEY_CACHE.size >= MAX_CACHED_SCHEMA_VALIDATORS) {
+        const oldest = SCHEMA_VALIDATOR_KEY_CACHE.keys().next().value;
+        if (oldest !== undefined) SCHEMA_VALIDATOR_KEY_CACHE.delete(oldest);
+      }
+      SCHEMA_VALIDATOR_KEY_CACHE.set(canonicalKey, compiled);
+    }
+    return compiled;
   } catch (error) {
     throw protocolError("invalid_type_schema", `invalid type schema: ${error}`);
   }

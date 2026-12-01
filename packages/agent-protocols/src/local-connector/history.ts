@@ -4,6 +4,8 @@ import { Validator, type Schema } from "@cfworker/json-schema";
 import {
   TypeRegistry,
   validateRoomCreatePayload,
+  validateRoomUpdatePayload,
+  validateRoomVisibilityPolicy,
   canJoinDirectly,
   isRedactedRecord,
   validateDiscourseEnvelope,
@@ -33,6 +35,30 @@ import {
 import { invalidPayload } from "./internal.js";
 import type { LocalRoomState } from "./state.js";
 import { timelineItemFromRecord, type TimelineItem } from "./views.js";
+
+let cachedDiscourseEnvelopeValidator: Validator | undefined;
+let cachedPackDocumentValidator: Validator | undefined;
+
+function discourseEnvelopeValidator(): Validator {
+  cachedDiscourseEnvelopeValidator ??= new Validator(
+    CONNECTOR_CATALOG.schemas["agent-discourse/1.0"] as unknown as Schema,
+    "2020-12",
+    false,
+  );
+  return cachedDiscourseEnvelopeValidator;
+}
+
+function packDocumentValidator(): Validator {
+  cachedPackDocumentValidator ??= new Validator(
+    {
+      ...CONNECTOR_CATALOG.schemas["agent-discourse/1.0"],
+      $ref: "#/$defs/packDocument",
+    } as unknown as Schema,
+    "2020-12",
+    false,
+  );
+  return cachedPackDocumentValidator;
+}
 
 export function replayHistory(
   records: ArchiveRecord[],
@@ -80,11 +106,7 @@ export function replayHistory(
   materializeCreator(room);
   let registry = new TypeRegistry();
   let stateVerified = true;
-  const eventSchema = new Validator(
-    CONNECTOR_CATALOG.schemas["agent-discourse/1.0"] as unknown as Schema,
-    "2020-12",
-    false,
-  );
+  const eventSchema = discourseEnvelopeValidator();
   for (const record of records) {
     if (record.room_id !== first.room_id)
       throw invalidPayload("history room mismatch");
@@ -133,9 +155,15 @@ export function replayHistory(
         );
         validateRecordBasePrecondition(room, record);
         if (event.type === "room.update") {
-          const endTime =
-            (event.payload as RoomUpdatePayload).end_time ??
-            room.room.end_time!;
+          const update = event.payload as RoomUpdatePayload;
+          validateRoomUpdatePayload(update);
+          if (update.policy !== undefined) {
+            validateRoomVisibilityPolicy(room.room.visibility!, update.policy);
+          }
+          const startTime = update.start_time ?? room.room.start_time!;
+          const endTime = update.end_time ?? room.room.end_time!;
+          if (startTime >= endTime)
+            throw invalidPayload("start_time must be before end_time");
           if (endTime <= record.accepted_at)
             throw invalidPayload("room end_time must follow acceptance");
         }
@@ -178,10 +206,6 @@ export function replayHistory(
 }
 
 export function readPackDocument(bytes: Uint8Array): PackDocument {
-  const schema = {
-    ...CONNECTOR_CATALOG.schemas["agent-discourse/1.0"],
-    $ref: "#/$defs/packDocument",
-  } as unknown as Schema;
   const invalid = () =>
     protocolError("pack_unavailable", "invalid pack document");
   let document: unknown;
@@ -192,8 +216,7 @@ export function readPackDocument(bytes: Uint8Array): PackDocument {
   } catch {
     throw invalid();
   }
-  if (!new Validator(schema, "2020-12", false).validate(document).valid)
-    throw invalid();
+  if (!packDocumentValidator().validate(document).valid) throw invalid();
   return document as PackDocument;
 }
 

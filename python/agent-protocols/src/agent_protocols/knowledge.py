@@ -465,6 +465,7 @@ class KnowledgePageTracker:
     def __init__(self, service: str):
         validate_origin(service)
         self.service = service
+        self._lock = threading.RLock()
         self._binding: dict[str, Any] | None = None
         self._scope: dict[str, Any] | None = None
         self._seen: set[str] = set()
@@ -476,31 +477,34 @@ class KnowledgePageTracker:
         validate_knowledge_query_response(response, request, self.service)
         binding = _query_binding(request)
         scope = {key: response[key] for key in ('service', 'checkpoint', 'as_of')}
-        if self._binding is None:
-            if 'cursor' in request:
-                fail('invalid_response', 'a traversal must start without a cursor')
-            self._last = binding['after_seq']
-        elif (self._next is None or request.get('cursor') != self._next
-                or binding != self._binding or scope != self._scope):
-            fail('invalid_response', 'pagination request or checkpoint scope changed')
-        ids = [record['envelope']['hash'] for record in response['result']]
-        sequences = [record['seq'] for record in response['result']]
-        if any(event_id in self._seen for event_id in ids) or (sequences and sequences[0] <= self._last):
-            fail('invalid_response', 'pagination repeated an event or moved backwards')
-        self._binding, self._scope = binding, scope
-        self._seen.update(ids)
-        if sequences:
-            self._last = sequences[-1]
-        self._next = response.get('next_cursor')
+        with self._lock:
+            if self._binding is None:
+                if 'cursor' in request:
+                    fail('invalid_response', 'a traversal must start without a cursor')
+                self._last = binding['after_seq']
+            elif (self._next is None or request.get('cursor') != self._next
+                    or binding != self._binding or scope != self._scope):
+                fail('invalid_response', 'pagination request or checkpoint scope changed')
+            ids = [record['envelope']['hash'] for record in response['result']]
+            sequences = [record['seq'] for record in response['result']]
+            if any(event_id in self._seen for event_id in ids) or (sequences and sequences[0] <= self._last):
+                fail('invalid_response', 'pagination repeated an event or moved backwards')
+            self._binding, self._scope = binding, scope
+            self._seen.update(ids)
+            if sequences:
+                self._last = sequences[-1]
+            self._next = response.get('next_cursor')
 
     @property
     def complete(self) -> bool:
-        return self._binding is not None and self._next is None
+        with self._lock:
+            return self._binding is not None and self._next is None
 
     @property
     def checkpoint(self) -> int | None:
         """A persistable `after_seq` for the next poll, only after every page was consumed."""
-        return self._scope['checkpoint'] if self.complete else None
+        with self._lock:
+            return self._scope['checkpoint'] if self._binding is not None and self._next is None and self._scope is not None else None
 
 
 class _RetainedEnvelopes(MappingABC):

@@ -1,11 +1,42 @@
 //! Historical reads replay independently of the live room and attention state.
 use super::*;
 use crate::discourse::{
-    pack_map, validate_room_join_review_payload, validate_room_write, verify_archive_chain,
+    pack_map, validate_room_join_review_payload, validate_room_update_payload,
+    validate_room_visibility_policy, validate_room_write, verify_archive_chain,
     verify_archive_records, verify_pack_digest, ArchiveManifest, Pack, PackDocument,
-    PermissionContext, Role, RoomState, TypeDeclaration, TypeRegistry,
+    PermissionContext, Role, RoomState, RoomUpdatePayload, TypeDeclaration, TypeRegistry,
 };
 use std::collections::BTreeSet;
+
+/// External pack documents are bounded to 1 MiB (Agent Discourse Section 12.5).
+const MAX_EXTERNAL_PACK_BYTES: usize = 1024 * 1024;
+/// Archive JSONL log downloads are bounded to 64 MiB.
+const MAX_ARCHIVE_BYTES: usize = 64 * 1024 * 1024;
+
+fn discourse_envelope_validator() -> Result<&'static jsonschema::Validator> {
+    static VALIDATOR: std::sync::OnceLock<std::result::Result<jsonschema::Validator, String>> =
+        std::sync::OnceLock::new();
+    VALIDATOR
+        .get_or_init(|| {
+            let schema = &catalog::catalog_data()["schemas"]["agent-discourse/1.0"];
+            jsonschema::validator_for(schema).map_err(|e| e.to_string())
+        })
+        .as_ref()
+        .map_err(|e| SdkError::InvalidPayload(e.clone()))
+}
+
+fn pack_document_validator() -> Result<&'static jsonschema::Validator> {
+    static VALIDATOR: std::sync::OnceLock<std::result::Result<jsonschema::Validator, String>> =
+        std::sync::OnceLock::new();
+    VALIDATOR
+        .get_or_init(|| {
+            let mut schema = catalog::catalog_data()["schemas"]["agent-discourse/1.0"].clone();
+            schema["$ref"] = json!("#/$defs/packDocument");
+            jsonschema::validator_for(&schema).map_err(|e| e.to_string())
+        })
+        .as_ref()
+        .map_err(|_| SdkError::PackUnavailable("invalid pack document".into()))
+}
 
 fn replay(
     records: &[ArchiveRecord],
@@ -51,9 +82,7 @@ fn replay(
     materialize_creator(&mut room);
     let mut registry = TypeRegistry::default();
     let mut state_verified = true;
-    let schema = &catalog::catalog_data()["schemas"]["agent-discourse/1.0"];
-    let validator =
-        jsonschema::validator_for(schema).map_err(|e| SdkError::InvalidPayload(e.to_string()))?;
+    let validator = discourse_envelope_validator()?;
     for record in records {
         if record.room_id() != first.room_id {
             return Err(SdkError::InvalidPayload("history room mismatch".into()));
@@ -114,7 +143,24 @@ fn replay(
                     )?;
                     validate_record_base_precondition(&room, record)?;
                     if event.kind == "room.update" {
-                        let end_time = event.payload["end_time"].as_i64().or(room.room.end_time);
+                        let update: RoomUpdatePayload =
+                            serde_json::from_value(event.payload.clone())?;
+                        validate_room_update_payload(&update)?;
+                        validate_room_visibility_policy(
+                            room.room
+                                .visibility
+                                .unwrap_or(crate::discourse::Visibility::Private),
+                            update.policy.as_ref().or(room.room.policy.as_ref()),
+                        )?;
+                        let start_time = update.start_time.or(room.room.start_time);
+                        let end_time = update.end_time.or(room.room.end_time);
+                        if let (Some(start), Some(end)) = (start_time, end_time) {
+                            if start >= end {
+                                return Err(SdkError::InvalidPayload(
+                                    "room start_time must be before end_time".into(),
+                                ));
+                            }
+                        }
                         if end_time.is_some_and(|end| end <= r.accepted_at) {
                             return Err(SdkError::InvalidPayload(
                                 "room end_time must follow acceptance".into(),
@@ -201,9 +247,7 @@ fn referenced_packs(records: &[ArchiveRecord]) -> Result<BTreeMap<String, String
 fn read_pack_document(bytes: &[u8]) -> Result<PackDocument> {
     let invalid = || SdkError::PackUnavailable("invalid pack document".into());
     let value: Value = crate::http_client::decode_json(bytes).map_err(|_| invalid())?;
-    let mut schema = catalog::catalog_data()["schemas"]["agent-discourse/1.0"].clone();
-    schema["$ref"] = json!("#/$defs/packDocument");
-    let validator = jsonschema::validator_for(&schema).map_err(|_| invalid())?;
+    let validator = pack_document_validator()?;
     if !validator.is_valid(&value) {
         return Err(invalid());
     }
@@ -266,8 +310,16 @@ mod tests {
 }
 
 pub(super) fn bundled_packs() -> Result<BTreeMap<String, Pack>> {
-    let registered: PackDocument = serde_json::from_value(catalog::catalog_data()["packs"].clone())?;
-    Ok(pack_map(&registered))
+    static PACKS: std::sync::OnceLock<std::result::Result<BTreeMap<String, Pack>, String>> =
+        std::sync::OnceLock::new();
+    PACKS
+        .get_or_init(|| {
+            serde_json::from_value::<PackDocument>(catalog::catalog_data()["packs"].clone())
+                .map(|registered| pack_map(&registered))
+                .map_err(|e| e.to_string())
+        })
+        .clone()
+        .map_err(SdkError::InvalidPayload)
 }
 
 impl LocalConnector {
@@ -280,7 +332,11 @@ impl LocalConnector {
             if self.require_allowed_origin(&url).is_err() {
                 continue;
             }
-            let bytes = self.connector_get(&url, None).await?.bytes().await?;
+            let bytes = crate::http_client::read_bounded_bytes(
+                self.connector_get(&url, None).await?,
+                MAX_EXTERNAL_PACK_BYTES,
+            )
+            .await?;
             verify_pack_digest(&bytes, &digest)?;
             let document = read_pack_document(&bytes)?;
             let pack = document.packs.iter().find(|p| p.id == url).ok_or_else(|| {
@@ -331,7 +387,11 @@ impl LocalConnector {
         let packs: PackDocument = serde_json::from_value(catalog::catalog_data()["packs"].clone())?;
         let mut packs = pack_map(&packs);
         for (url, digest) in referenced_packs(&records)? {
-            let bytes = self.connector_get(&url, None).await?.bytes().await?;
+            let bytes = crate::http_client::read_bounded_bytes(
+                self.connector_get(&url, None).await?,
+                MAX_EXTERNAL_PACK_BYTES,
+            )
+            .await?;
             verify_pack_digest(&bytes, &digest)?;
             let document = read_pack_document(&bytes)?;
             let pack = document.packs.iter().find(|p| p.id == url).ok_or_else(|| {
@@ -377,12 +437,13 @@ impl LocalConnector {
             return Err(SdkError::PermissionDenied);
         }
         let jwt = self.request_jwt(&key.0)?;
-        let manifest: ArchiveManifest = crate::http_client::read_json(
+        let manifest: ArchiveManifest = crate::http_client::read_bounded_json(
             self.connector_get(
                 &format!("{}/{}/archive", client.rooms_url(), key.1),
                 Some(&jwt),
             )
             .await?,
+            crate::http_client::MAX_DISCOVERY_DOCUMENT_BYTES,
         )
         .await?;
         if manifest.protocol != "agent-discourse/1.0"
@@ -398,7 +459,11 @@ impl LocalConnector {
         if service_origin(url)? != key.0 {
             return Err(SdkError::PermissionDenied);
         }
-        let bytes = self.connector_get(url, Some(&jwt)).await?.bytes().await?;
+        let bytes = crate::http_client::read_bounded_bytes(
+            self.connector_get(url, Some(&jwt)).await?,
+            MAX_ARCHIVE_BYTES,
+        )
+        .await?;
         let log = std::str::from_utf8(&bytes)
             .map_err(|_| SdkError::protocol("invalid_event", "archive is not UTF-8"))?;
         let records: Vec<ArchiveRecord> = log
@@ -424,11 +489,11 @@ impl LocalConnector {
             if service_origin(&entry.url)? != key.0 {
                 return Err(SdkError::PermissionDenied);
             }
-            let bytes = self
-                .connector_get(&entry.url, Some(&jwt))
-                .await?
-                .bytes()
-                .await?;
+            let bytes = crate::http_client::read_bounded_bytes(
+                self.connector_get(&entry.url, Some(&jwt)).await?,
+                MAX_EXTERNAL_PACK_BYTES,
+            )
+            .await?;
             verify_pack_digest(&bytes, &entry.digest)?;
             let document = read_pack_document(&bytes)?;
             let pack = document

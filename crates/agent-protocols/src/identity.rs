@@ -389,6 +389,25 @@ pub struct ListResponse<T> {
     pub next_cursor: Option<String>,
 }
 
+/// Validates the normative Agent Identity Section 8.2 list invariants:
+/// `next_cursor` must be non-empty when present, and an empty `result` page
+/// must never carry `next_cursor`.
+pub fn validate_list_response<T>(response: &ListResponse<T>) -> Result<()> {
+    if response.next_cursor.as_deref() == Some("") {
+        return Err(SdkError::protocol(
+            "invalid_response",
+            "list next_cursor must not be empty",
+        ));
+    }
+    if response.result.is_empty() && response.next_cursor.is_some() {
+        return Err(SdkError::protocol(
+            "invalid_response",
+            "empty list page must not carry next_cursor",
+        ));
+    }
+    Ok(())
+}
+
 /// An accepted envelope with the service's acceptance time (Section 8.3).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct AcceptedRecord<P = Value> {

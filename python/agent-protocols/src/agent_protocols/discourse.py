@@ -10,9 +10,11 @@ never need to understand application semantics.
 from __future__ import annotations
 
 import base64
+from collections import OrderedDict
 import copy
 import hashlib
 import re
+import threading
 from typing import Any, Iterable, Literal, TypedDict
 
 import rfc8785
@@ -442,7 +444,7 @@ def validate_type_def(definition: dict[str, Any]) -> None:
         raise AgentProtocolError("invalid_event", f"invalid type status: {status}")
     for hint in ("rate_hint", "max_payload_hint"):
         value = definition.get(hint)
-        if value is not None and (type(value) is not int or value < 1):
+        if value is not None and (type(value) is not int or value < 1 or value > MAX_SAFE_NONCE):
             raise AgentProtocolError("invalid_event", "type definition hints must be positive integers")
 
 
@@ -500,7 +502,7 @@ def validate_pack_import(declaration: dict[str, Any]) -> None:
                 raise AgentProtocolError("invalid_event", f"invalid type status: {status}")
             for hint in ("rate_hint", "max_payload_hint"):
                 value = override.get(hint)
-                if value is not None and (type(value) is not int or value < 1):
+                if value is not None and (type(value) is not int or value < 1 or value > MAX_SAFE_NONCE):
                     raise AgentProtocolError("invalid_event", "type override hints must be positive integers")
 
 
@@ -763,6 +765,18 @@ _ROOM_JOIN_REVIEW_FIELDS = frozenset({"request", "decision", "role", "reason", "
 _ROOM_MEMBER_REMOVE_FIELDS = frozenset({"member", "ban", "reason", "references", "extra"})
 
 
+def _validate_room_tags(tags: Any) -> None:
+    if not isinstance(tags, list):
+        raise AgentProtocolError("invalid_event", "room tags must be an array")
+    seen: set[str] = set()
+    for tag in tags:
+        if not isinstance(tag, str) or _is_blank(tag):
+            raise AgentProtocolError("invalid_event", "room tags must be non-empty strings")
+        if tag in seen:
+            raise AgentProtocolError("invalid_event", "room tags must be unique")
+        seen.add(tag)
+
+
 def validate_room_create_payload(payload: dict[str, Any]) -> None:
     if not isinstance(payload, dict):
         raise AgentProtocolError("invalid_event", "room.create payload must be an object")
@@ -781,6 +795,10 @@ def validate_room_create_payload(payload: dict[str, Any]) -> None:
     end_time = payload.get("end_time")
     if type(start_time) is not int or type(end_time) is not int or start_time >= end_time:
         raise AgentProtocolError("invalid_event", "start_time must be before end_time")
+    if "tags" in payload and payload["tags"] is not None:
+        _validate_room_tags(payload["tags"])
+    elif "tags" in payload and payload["tags"] is None:
+        raise AgentProtocolError("invalid_event", "room tags must be an array")
     validate_room_policy(payload.get("policy"))
     validate_room_visibility_policy(payload["visibility"], payload.get("policy"))
     types = payload.get("types")
@@ -863,7 +881,7 @@ def validate_room_update_payload(payload: dict[str, Any]) -> None:
     """Shape checks for a `room.update` payload. State-dependent rules — room
     status, effective time ordering against the current contract — remain
     host-side."""
-    if not payload:
+    if not isinstance(payload, dict) or not payload:
         raise AgentProtocolError("invalid_event", "room.update payload must not be empty")
     for field in payload:
         if field not in _ROOM_UPDATE_FIELDS:
@@ -873,8 +891,14 @@ def validate_room_update_payload(payload: dict[str, Any]) -> None:
     topic = payload.get("topic")
     if "topic" in payload and (not isinstance(topic, str) or _is_blank(topic)):
         raise AgentProtocolError("invalid_event", "room topic must not be empty")
+    if "tags" in payload:
+        _validate_room_tags(payload["tags"])
     start_time = payload.get("start_time")
     end_time = payload.get("end_time")
+    if "start_time" in payload and type(start_time) is not int:
+        raise AgentProtocolError("invalid_event", "start_time must be an integer")
+    if "end_time" in payload and type(end_time) is not int:
+        raise AgentProtocolError("invalid_event", "end_time must be an integer")
     if start_time is not None and end_time is not None and start_time >= end_time:
         raise AgentProtocolError("invalid_event", "start_time must be before end_time")
     validate_room_policy(payload.get("policy"))
@@ -898,7 +922,9 @@ class TypeRegistry:
     """The effective set of type definitions active in a room."""
 
     def __init__(self) -> None:
+        self._lock = threading.RLock()
         self._types: dict[str, dict[str, Any]] = {}
+        self._validators: dict[str, Draft202012Validator] = {}
 
     @classmethod
     def from_declarations(
@@ -924,29 +950,34 @@ class TypeRegistry:
         and returns the type names it declared. Declaring an existing type is
         a redefinition: it must keep the type's kind, and the latest
         definition wins."""
-        if is_pack_import(declaration):
-            staged = TypeRegistry()
-            staged._types = dict(self._types)
-            names = staged._import(declaration, packs or {})
-            self._types = staged._types
-            return names
-        if isinstance(declaration, dict) and "type" in declaration:
-            self.define(declaration)
-            return [declaration["type"]]
-        else:
+        with self._lock:
+            if is_pack_import(declaration):
+                staged = TypeRegistry()
+                staged._types = dict(self._types)
+                staged._validators = dict(self._validators)
+                names = staged._import(declaration, packs or {})
+                self._types = staged._types
+                self._validators = staged._validators
+                return names
+            if isinstance(declaration, dict) and "type" in declaration:
+                self.define(declaration)
+                return [declaration["type"]]
             raise AgentProtocolError(
                 "invalid_event", "type declaration must be an inline definition or a pack import"
             )
 
     def define(self, definition: dict[str, Any]) -> None:
         validate_type_def(definition)
-        existing = self._types.get(definition["type"])
-        if existing is not None and existing.get("kind") != definition.get("kind"):
-            raise AgentProtocolError(
-                "type_conflict",
-                f"type {definition['type']} cannot change kind from {existing.get('kind')} to {definition.get('kind')}",
-            )
-        self._types[definition["type"]] = definition
+        validator = _compile_schema(definition["schema"])
+        with self._lock:
+            existing = self._types.get(definition["type"])
+            if existing is not None and existing.get("kind") != definition.get("kind"):
+                raise AgentProtocolError(
+                    "type_conflict",
+                    f"type {definition['type']} cannot change kind from {existing.get('kind')} to {definition.get('kind')}",
+                )
+            self._types[definition["type"]] = definition
+            self._validators[definition["type"]] = validator
 
     def _import(self, declaration: dict[str, Any], packs: dict[str, dict[str, Any]]) -> list[str]:
         validate_pack_import(declaration)
@@ -982,25 +1013,32 @@ class TypeRegistry:
         return declared
 
     def get(self, event_type: str) -> dict[str, Any] | None:
-        return self._types.get(event_type)
+        with self._lock:
+            return self._types.get(event_type)
 
     def __contains__(self, event_type: str) -> bool:
-        return event_type in self._types
+        with self._lock:
+            return event_type in self._types
 
     def __len__(self) -> int:
-        return len(self._types)
+        with self._lock:
+            return len(self._types)
 
     def definitions(self) -> list[dict[str, Any]]:
-        return list(self._types.values())
+        with self._lock:
+            return list(self._types.values())
 
     def validate_payload(self, event_type: str, payload: Any) -> None:
         """Validates a custom event payload against the type's schema and status."""
-        definition = self._types.get(event_type)
+        with self._lock:
+            definition = self._types.get(event_type)
+            validator = self._validators.get(event_type)
         if definition is None:
             raise AgentProtocolError("type_not_defined", f"event type is not defined in the room: {event_type}")
         if definition.get("status", "active") == "disabled":
             raise AgentProtocolError("type_disabled", f"event type is disabled in this room: {event_type}")
-        validator = _compile_schema(definition["schema"])
+        if validator is None:
+            validator = _compile_schema(definition["schema"])
         errors = sorted(validator.iter_errors(payload), key=lambda error: list(error.absolute_path))
         if errors:
             detail = "; ".join(error.message for error in errors[:3])
@@ -1015,13 +1053,36 @@ def validate_event_against_registry(event_type: str, payload: Any, registry: Typ
     registry.validate_payload(event_type, payload)
 
 
+_SCHEMA_CACHE_LOCK = threading.RLock()
+_SCHEMA_VALIDATOR_CACHE: OrderedDict[bytes, Draft202012Validator] = OrderedDict()
+_MAX_CACHED_SCHEMA_VALIDATORS = 512
+
+
 def _compile_schema(schema: dict[str, Any]) -> Draft202012Validator:
+    cache_key: bytes | None = None
+    try:
+        cache_key = rfc8785.dumps(schema)
+    except Exception:
+        cache_key = None
+    if cache_key is not None:
+        with _SCHEMA_CACHE_LOCK:
+            cached = _SCHEMA_VALIDATOR_CACHE.get(cache_key)
+            if cached is not None:
+                _SCHEMA_VALIDATOR_CACHE.move_to_end(cache_key)
+                return cached
     try:
         Draft202012Validator.check_schema(schema)
     except Exception as error:  # jsonschema.SchemaError
         raise AgentProtocolError("invalid_type_schema", f"invalid type schema: {error}") from error
     # Annotation keywords are never asserted (Section 12.3.1).
-    return Draft202012Validator(_portable_validation_schema(schema))
+    compiled = Draft202012Validator(_portable_validation_schema(schema))
+    if cache_key is not None:
+        with _SCHEMA_CACHE_LOCK:
+            _SCHEMA_VALIDATOR_CACHE[cache_key] = compiled
+            _SCHEMA_VALIDATOR_CACHE.move_to_end(cache_key)
+            while len(_SCHEMA_VALIDATOR_CACHE) > _MAX_CACHED_SCHEMA_VALIDATORS:
+                _SCHEMA_VALIDATOR_CACHE.popitem(last=False)
+    return compiled
 
 
 def verify_pack_digest(data: bytes, digest: str) -> None:

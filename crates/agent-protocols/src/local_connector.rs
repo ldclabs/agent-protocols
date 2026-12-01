@@ -147,6 +147,7 @@ pub struct LocalConnector {
     /// the snapshot (see [`LocalConnector::mail_keys_snapshot`]).
     mail_keys: BTreeMap<String, MailEncryptionKey>,
     http: reqwest::Client,
+    network_policy: Option<crate::http_client::NetworkPolicy>,
     discovery: DiscoveryCache,
 }
 
@@ -164,10 +165,8 @@ impl LocalConnector {
             mail_persistence: None,
             // Requests carrying owner JWTs never follow redirects (Agent
             // Mail Section 8.1), and every service is an allowed origin.
-            http: reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .expect("valid HTTP client"),
+            http: crate::http_client::default_http_client(),
+            network_policy: None,
             discovery: DiscoveryCache::new(),
         }
     }
@@ -289,6 +288,19 @@ impl LocalConnector {
         self.http = client;
         self.discovery = DiscoveryCache::new();
         self
+    }
+
+    /// Enforces `policy` before every outbound HTTP request made by the connector,
+    /// including unallowlisted principal resolution hops.
+    pub fn with_network_policy(mut self, policy: crate::http_client::NetworkPolicy) -> Self {
+        self.network_policy = Some(policy);
+        self.discovery = DiscoveryCache::new();
+        self
+    }
+
+    /// Enforces [`crate::http_client::public_network_policy`] on every outbound HTTP request.
+    pub fn with_public_network_policy(self) -> Self {
+        self.with_network_policy(crate::http_client::public_network_policy_arc())
     }
 
     /// Uses `cache` for discovered Discourse and Knowledge clients; set it
@@ -1082,6 +1094,7 @@ impl LocalConnector {
     /// presented as a name for it.
     async fn resolve_principal(&self, url: &str) -> Result<(PrincipalDocument, bool)> {
         let document = DelegationClient::with_client(url, self.http.clone())
+            .with_optional_network_policy(self.network_policy.clone())
             .principal(Some(url))
             .await?;
         let alias = document.id != url && is_principal_alias(&document, url);
@@ -1101,7 +1114,12 @@ impl LocalConnector {
             ))
         })?;
         self.require_allowed_host(&origin)?;
-        Ok(DelegationClient::discover_with_client(&origin, self.http.clone()).await)
+        Ok(DelegationClient::discover_with_policy(
+            &origin,
+            self.http.clone(),
+            self.network_policy.clone(),
+        )
+        .await)
     }
 
     /// Resolves the principal and refuses when the active Agent ID is not one
@@ -1199,7 +1217,7 @@ impl LocalConnector {
         let jwt = self.request_jwt(&origin)?;
         let service = match &principal {
             Some(p) => self.principal_delegation_service(p).await?,
-            None => DelegationClient::discover_with_client(&origin, self.http.clone()).await,
+            None => DelegationClient::discover_with_policy(&origin, self.http.clone(), self.network_policy.clone()).await,
         };
         let request = DelegationQueryRequest {
             subject: if principal.is_none() {
@@ -2202,15 +2220,21 @@ impl LocalConnector {
         let client = match cached {
             Some(client) => client,
             None => {
-                let discovered =
-                    DiscourseClient::from_discovery(&host, self.http.clone(), true).await;
+                let discovered = DiscourseClient::from_discovery_with_policy(
+                    &host,
+                    self.http.clone(),
+                    true,
+                    self.network_policy.clone(),
+                )
+                .await;
                 let (client, keep) = match discovered {
                     Ok(client) => (client, true),
                     // Discovery is optional: a host that answers without a
                     // document uses the default paths, and one that could not
                     // answer is asked again next time.
                     Err(error) => (
-                        DiscourseClient::with_client(&host, self.http.clone()),
+                        DiscourseClient::with_client(&host, self.http.clone())
+                            .with_optional_network_policy(self.network_policy.clone()),
                         !mail_tools::is_transient(&error),
                     ),
                 };

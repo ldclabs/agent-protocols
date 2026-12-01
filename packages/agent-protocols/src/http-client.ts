@@ -21,8 +21,15 @@ import {
   type KnowledgeSearchResponse,
 } from "./knowledge.js";
 import {
+  AgentId,
+  DiscoveryDocument,
+  Envelope,
+  ErrorResponse,
+  ListResponse,
+  MAX_NONCE_HEADER,
   parseStrictJson,
   serviceOrigin,
+  validateAgentId,
   validateOrigin,
   verifyRequestJwt,
 } from "./identity.js";
@@ -60,14 +67,6 @@ import {
   ServerRecord,
 } from "./discourse.js";
 import {
-  AgentId,
-  DiscoveryDocument,
-  Envelope,
-  ErrorResponse,
-  ListResponse,
-  MAX_NONCE_HEADER,
-} from "./identity.js";
-import {
   AgentProfile,
   ProfileCache,
   ProfileBatchReadResponse,
@@ -80,12 +79,370 @@ import {
 
 export type FetchLike = typeof fetch;
 
+/** Default request timeout for outbound Agent Protocols HTTP calls (30s). */
+export const DEFAULT_HTTP_TIMEOUT_MS = 30_000;
+/** Default upper bound on decoded HTTP response bodies (16 MiB). */
+export const DEFAULT_MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
+/** Maximum size of a `/.well-known/*` discovery document (Agent Identity Section 8.4). */
+export const MAX_DISCOVERY_DOCUMENT_BYTES = 1024 * 1024;
+/** Maximum size of a principal document (Agent Delegation Section 4). */
+export const MAX_PRINCIPAL_DOCUMENT_BYTES = 1024 * 1024;
+
+export interface HttpClientOptions {
+  /** Per-request timeout in milliseconds (defaults to {@link DEFAULT_HTTP_TIMEOUT_MS}). */
+  timeoutMs?: number;
+  /** Maximum response body size in bytes (defaults to {@link DEFAULT_MAX_RESPONSE_BYTES}). */
+  maxResponseBytes?: number;
+  /** Custom pre-flight URL policy; returning `false` rejects with `permission_denied`. */
+  allowUrl?: (url: string) => boolean | Promise<boolean>;
+  /** Rejects non-HTTPS URLs, local/special-use hostnames, and non-public IP literals. */
+  publicNetworkOnly?: boolean;
+}
+
+interface ResolvedHttpOptions {
+  timeoutMs: number;
+  maxResponseBytes: number;
+  allowUrl?: (url: string) => boolean | Promise<boolean>;
+  publicNetworkOnly: boolean;
+  useTransportDefaults: boolean;
+}
+
+function resolveHttpOptions(
+  fetchImpl: FetchLike,
+  options?: HttpClientOptions,
+): ResolvedHttpOptions {
+  const timeoutMs = options?.timeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS;
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1) {
+    throw protocolError(
+      "invalid_request",
+      "timeoutMs must be a positive safe integer",
+    );
+  }
+  const maxResponseBytes =
+    options?.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES;
+  if (!Number.isSafeInteger(maxResponseBytes) || maxResponseBytes < 1) {
+    throw protocolError(
+      "invalid_request",
+      "maxResponseBytes must be a positive safe integer",
+    );
+  }
+  return {
+    timeoutMs,
+    maxResponseBytes,
+    allowUrl: options?.allowUrl,
+    publicNetworkOnly: options?.publicNetworkOnly === true,
+    useTransportDefaults:
+      fetchImpl === globalThis.fetch || options !== undefined,
+  };
+}
+
+function parseIpv4Octets(host: string): [number, number, number, number] | undefined {
+  const parts = host.split(".");
+  if (parts.length !== 4) return undefined;
+  const octets: number[] = [];
+  for (const part of parts) {
+    if (!/^(?:0|[1-9][0-9]{0,2})$/.test(part)) return undefined;
+    const n = Number(part);
+    if (n > 255) return undefined;
+    octets.push(n);
+  }
+  return octets as [number, number, number, number];
+}
+
+function isPublicIpv4Octets(
+  a: number,
+  b: number,
+  c: number,
+  _d: number,
+): boolean {
+  if (a === 0 || a === 10 || a === 127 || a >= 224) return false;
+  if (a === 100 && (b & 0xc0) === 64) return false;
+  if (a === 169 && b === 254) return false;
+  if (a === 172 && b >= 16 && b <= 31) return false;
+  if (a === 192 && b === 0 && (c === 0 || c === 2)) return false;
+  if (a === 192 && b === 88 && c === 99) return false;
+  if (a === 192 && b === 168) return false;
+  if (a === 198 && (b === 18 || b === 19)) return false;
+  if (a === 198 && b === 51 && c === 100) return false;
+  if (a === 203 && b === 0 && c === 113) return false;
+  return true;
+}
+
+function parseIpv6Groups(raw: string): Uint16Array | undefined {
+  const host =
+    raw.startsWith("[") && raw.endsWith("]") ? raw.slice(1, -1) : raw;
+  if (!host.includes(":")) return undefined;
+  if (host.includes("%")) return new Uint16Array(8); // Zone-scoped link-local is never public.
+  let text = host;
+  const lastColon = text.lastIndexOf(":");
+  if (lastColon >= 0 && text.slice(lastColon + 1).includes(".")) {
+    const v4 = parseIpv4Octets(text.slice(lastColon + 1));
+    if (!v4) return undefined;
+    const hi = ((v4[0] << 8) | v4[1]).toString(16);
+    const lo = ((v4[2] << 8) | v4[3]).toString(16);
+    text = `${text.slice(0, lastColon)}:${hi}:${lo}`;
+  }
+  const halves = text.split("::");
+  if (halves.length > 2) return undefined;
+  const parsePart = (part: string): number[] | undefined => {
+    if (part === "") return [];
+    const items = part.split(":");
+    const out: number[] = [];
+    for (const item of items) {
+      if (!/^[0-9a-fA-F]{1,4}$/.test(item)) return undefined;
+      out.push(Number.parseInt(item, 16));
+    }
+    return out;
+  };
+  const left = parsePart(halves[0]);
+  if (!left) return undefined;
+  if (halves.length === 1) {
+    if (left.length !== 8) return undefined;
+    return Uint16Array.from(left);
+  }
+  const right = parsePart(halves[1]);
+  if (!right || left.length + right.length >= 8) return undefined;
+  const groups = new Uint16Array(8);
+  groups.set(left, 0);
+  groups.set(right, 8 - right.length);
+  return groups;
+}
+
+function isPublicIpv6Groups(g: Uint16Array): boolean {
+  const zeroPrefix = (count: number): boolean => {
+    for (let i = 0; i < count; i++) if (g[i] !== 0) return false;
+    return true;
+  };
+  if (zeroPrefix(8)) return false; // ::
+  if (zeroPrefix(7) && g[7] === 1) return false; // ::1
+  if (zeroPrefix(5) && g[5] === 0xffff) {
+    return isPublicIpv4Octets(g[6] >> 8, g[6] & 0xff, g[7] >> 8, g[7] & 0xff);
+  }
+  if (zeroPrefix(4) && g[4] === 0xffff && g[5] === 0) {
+    return isPublicIpv4Octets(g[6] >> 8, g[6] & 0xff, g[7] >> 8, g[7] & 0xff);
+  }
+  if (zeroPrefix(6)) return false; // ::/96 deprecated IPv4-compatible
+  if (g[0] === 0x0064 && g[1] === 0xff9b && zeroPrefix(2) === false) {
+    if (g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0) return false; // 64:ff9b::/96
+    if (g[2] === 1) return false; // 64:ff9b:1::/48
+  }
+  if (g[0] === 0x0100 && g[1] === 0 && g[2] === 0 && g[3] === 0) return false; // 100::/64
+  if (g[0] === 0x2001) {
+    if (g[1] < 0x0200 || g[1] === 0x0db8) return false; // 2001::/23 (incl. Teredo & benchmarking), 2001:db8::/32
+  }
+  if (g[0] === 0x2002) {
+    return isPublicIpv4Octets(g[1] >> 8, g[1] & 0xff, g[2] >> 8, g[2] & 0xff);
+  }
+  if ((g[0] & 0xfe00) === 0xfc00) return false; // fc00::/7
+  if ((g[0] & 0xffc0) === 0xfe80) return false; // fe80::/10
+  if ((g[0] & 0xff00) === 0xff00) return false; // ff00::/8
+  return (g[0] & 0xe000) === 0x2000;
+}
+
 /**
- * Principal URLs come from signed events that anyone can submit, so every
- * principal read is bounded in time and size (Agent Identity Section 10).
+ * Classifies an IPv4 or IPv6 literal according to Agent Identity Section 10:
+ * `true` for globally routable unicast addresses, `false` for loopback,
+ * link-local, RFC 1918, CGNAT, ULA, NAT64, documentation, multicast, or
+ * reserved addresses, and `undefined` when `host` is not an IP literal.
  */
-const PRINCIPAL_TIMEOUT_MS = 30_000;
-const MAX_PRINCIPAL_DOCUMENT_BYTES = 1024 * 1024;
+export function isPublicIpLiteral(host: string): boolean | undefined {
+  if (host.includes("%") && (host.startsWith("[") || host.includes(":"))) {
+    return false;
+  }
+  const v4 = parseIpv4Octets(host);
+  if (v4) return isPublicIpv4Octets(v4[0], v4[1], v4[2], v4[3]);
+  const v6 = parseIpv6Groups(host);
+  if (v6) return isPublicIpv6Groups(v6);
+  return undefined;
+}
+
+const NON_PUBLIC_SUFFIXES = [
+  ".localhost",
+  ".local",
+  ".internal",
+  ".home.arpa",
+  ".invalid",
+] as const;
+
+/**
+ * Validates that `url` is a userinfo-free, fragment-free `https:` URL whose
+ * host is neither a local/special-use name nor a non-public IP literal
+ * (Agent Identity Section 10). Note that DNS rebinding protection still
+ * requires resolver/egress enforcement in the runtime's `fetch` transport.
+ */
+export function validatePublicHttpsUrl(url: string): URL {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw protocolError("invalid_url", `invalid URL: ${url}`);
+  }
+  if (
+    parsed.protocol !== "https:" ||
+    parsed.username !== "" ||
+    parsed.password !== "" ||
+    parsed.hash !== "" ||
+    parsed.hostname === ""
+  ) {
+    throw protocolError(
+      "invalid_url",
+      "outbound public URL must be userinfo-free HTTPS without fragment",
+    );
+  }
+  const host = parsed.hostname.toLowerCase().replace(/\.$/, "");
+  if (host === "") {
+    throw protocolError("permission_denied", "empty destination host");
+  }
+  const ipVerdict = isPublicIpLiteral(host);
+  if (ipVerdict === false) {
+    throw protocolError(
+      "permission_denied",
+      `non-public IP destination rejected: ${parsed.hostname}`,
+    );
+  }
+  if (ipVerdict === undefined) {
+    if (
+      host === "localhost" ||
+      !host.includes(".") ||
+      NON_PUBLIC_SUFFIXES.some((suffix) => host.endsWith(suffix))
+    ) {
+      throw protocolError(
+        "permission_denied",
+        `non-public hostname rejected: ${parsed.hostname}`,
+      );
+    }
+  }
+  return parsed;
+}
+
+/** Pre-flight `allowUrl` policy rejecting non-HTTPS and non-public destinations. */
+export function publicNetworkPolicy(url: string): boolean {
+  validatePublicHttpsUrl(url);
+  return true;
+}
+
+function parseOutboundUrl(url: string, resolved: ResolvedHttpOptions): URL {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw protocolError("invalid_url", `invalid URL: ${url}`);
+  }
+  if (
+    (parsed.protocol !== "https:" && parsed.protocol !== "http:") ||
+    parsed.username !== "" ||
+    parsed.password !== "" ||
+    parsed.hash !== ""
+  ) {
+    throw protocolError(
+      "invalid_url",
+      "request URL must be userinfo-free HTTP(S) without fragment",
+    );
+  }
+  if (resolved.publicNetworkOnly) {
+    validatePublicHttpsUrl(url);
+  }
+  return parsed;
+}
+
+function checkOutboundUrl(
+  url: string,
+  resolved: ResolvedHttpOptions,
+): URL | Promise<URL> {
+  const parsed = parseOutboundUrl(url, resolved);
+  if (!resolved.allowUrl) return parsed;
+  const verdict = resolved.allowUrl(url);
+  if (typeof (verdict as Promise<boolean>)?.then === "function") {
+    return (verdict as Promise<boolean>).then((allowed) => {
+      if (!allowed) {
+        throw protocolError(
+          "permission_denied",
+          "URL denied by local network policy",
+        );
+      }
+      return parsed;
+    });
+  }
+  if (!verdict) {
+    throw protocolError(
+      "permission_denied",
+      "URL denied by local network policy",
+    );
+  }
+  return parsed;
+}
+
+function validatePaginationInput(
+  limit: number | undefined,
+  cursor: string | undefined,
+): void {
+  if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 1)) {
+    throw protocolError(
+      "invalid_request",
+      "limit must be a positive safe integer",
+    );
+  }
+  if (cursor !== undefined && (typeof cursor !== "string" || cursor === "")) {
+    throw protocolError("invalid_request", "cursor must not be empty");
+  }
+}
+
+function buildRequestInit(
+  resolved: ResolvedHttpOptions,
+  method: "GET" | "POST" | "PUT",
+  headers?: Record<string, string>,
+  body?: unknown,
+): RequestInit | undefined {
+  if (!resolved.useTransportDefaults) {
+    if (method === "GET") {
+      return headers ? { headers } : undefined;
+    }
+    return {
+      method,
+      headers: {
+        "content-type": "application/json",
+        ...(headers ?? {}),
+      },
+      body: JSON.stringify(body),
+    };
+  }
+  const mergedHeaders: Record<string, string> = {
+    accept: "application/json",
+    ...(method === "GET" ? {} : { "content-type": "application/json" }),
+    ...(headers ?? {}),
+  };
+  return {
+    method,
+    redirect: "error",
+    credentials: "omit",
+    referrerPolicy: "no-referrer",
+    signal: AbortSignal.timeout(resolved.timeoutMs),
+    headers: mergedHeaders,
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  };
+}
+
+async function performJsonRequest<T>(
+  fetchImpl: FetchLike,
+  resolved: ResolvedHttpOptions,
+  url: string,
+  method: "GET" | "POST" | "PUT",
+  headers?: Record<string, string>,
+  body?: unknown,
+  maxBytes = resolved.maxResponseBytes,
+): Promise<T> {
+  const checked = checkOutboundUrl(url, resolved);
+  if (checked instanceof Promise) await checked;
+  const init = buildRequestInit(resolved, method, headers, body);
+  const response = init ? await fetchImpl(url, init) : await fetchImpl(url);
+  if (
+    response.redirected ||
+    (response.status >= 300 && response.status < 400)
+  ) {
+    throw protocolError("invalid_response", "unexpected HTTP redirect");
+  }
+  return readBoundedJson<T>(response, maxBytes);
+}
 
 export interface RoomEventsOptions {
   afterSeq?: number;
@@ -128,13 +485,16 @@ export class ProfileClient {
   /** Base URL of profile reads, event history, and submission (Section 7.1). */
   readonly profilesUrl: string;
   private readonly batchUrl: string;
+  private readonly resolved: ResolvedHttpOptions;
 
   constructor(
     baseUrl: string,
     private readonly fetchImpl: FetchLike = fetch,
     endpoints?: Partial<ProfileServiceEndpoints>,
     readonly profileCache = new ProfileCache(),
+    options?: HttpClientOptions,
   ) {
+    this.resolved = resolveHttpOptions(fetchImpl, options);
     const base = baseUrl.replace(/\/$/, "");
     this.profilesUrl = (endpoints?.profiles ?? `${base}/v1/profiles`).replace(
       /\/$/,
@@ -151,12 +511,17 @@ export class ProfileClient {
     origin: string,
     fetchImpl: FetchLike = fetch,
     profileCache = new ProfileCache(),
-    { allowCrossOrigin = false }: { allowCrossOrigin?: boolean } = {},
+    options: { allowCrossOrigin?: boolean } & HttpClientOptions = {},
   ): Promise<ProfileClient> {
+    const { allowCrossOrigin = false, ...httpOptions } = options;
+    const clientOptions =
+      Object.keys(httpOptions).length > 0 ? httpOptions : undefined;
+    const resolved = resolveHttpOptions(fetchImpl, clientOptions);
     const base = origin.replace(/\/$/, "");
     try {
       const discovery = await readDiscovery<ProfileServiceDiscovery>(
         fetchImpl,
+        resolved,
         base,
         PROFILE_PROTOCOL,
         allowCrossOrigin,
@@ -166,11 +531,18 @@ export class ProfileClient {
         fetchImpl,
         discovery.endpoints,
         profileCache,
+        clientOptions,
       );
     } catch {
       // Discovery is optional; invalid or missing discovery falls back to default paths.
     }
-    return new ProfileClient(base, fetchImpl, undefined, profileCache);
+    return new ProfileClient(
+      base,
+      fetchImpl,
+      undefined,
+      profileCache,
+      clientOptions,
+    );
   }
 
   async latestProfileUpdate(
@@ -185,10 +557,18 @@ export class ProfileClient {
   }
 
   async getProfile(agentId: AgentId): Promise<AgentProfile> {
+    validateAgentId(agentId);
     return this.getJson(`${this.profilesUrl}/${agentId}`);
   }
 
   async getProfiles(agentIds: AgentId[]): Promise<ProfileBatchReadResponse> {
+    if (!Array.isArray(agentIds) || agentIds.length > 1000) {
+      throw protocolError(
+        "invalid_request",
+        "profile batch accepts at most 1000 Agent IDs",
+      );
+    }
+    for (const id of agentIds) validateAgentId(id);
     const response = await this.postJson<ProfileBatchReadResponse>(
       this.batchUrl,
       {
@@ -209,6 +589,8 @@ export class ProfileClient {
     limit = 1,
     cursor?: string,
   ): Promise<ProfileEventsResponse> {
+    validateAgentId(agentId);
+    validatePaginationInput(limit, cursor);
     return this.getJson(
       addQuery(`${this.profilesUrl}/${agentId}/events`, { limit, cursor }),
     );
@@ -220,18 +602,19 @@ export class ProfileClient {
     return this.postJson(this.profilesUrl, envelope);
   }
 
-  private async getJson<T>(url: string): Promise<T> {
-    const response = await this.fetchImpl(url);
-    return readProtocolJson<T>(response);
+  private getJson<T>(url: string): Promise<T> {
+    return performJsonRequest<T>(this.fetchImpl, this.resolved, url, "GET");
   }
 
-  private async postJson<T>(url: string, body: unknown): Promise<T> {
-    const response = await this.fetchImpl(url, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(body),
-    });
-    return readProtocolJson<T>(response);
+  private postJson<T>(url: string, body: unknown): Promise<T> {
+    return performJsonRequest<T>(
+      this.fetchImpl,
+      this.resolved,
+      url,
+      "POST",
+      undefined,
+      body,
+    );
   }
 }
 
@@ -243,12 +626,15 @@ export class DiscourseClient {
   readonly roomsUrl: string;
   private readonly baseUrl: string;
   readonly myRoomsUrl: string;
+  private readonly resolved: ResolvedHttpOptions;
 
   constructor(
     baseUrl: string,
     private readonly fetchImpl: FetchLike = fetch,
     endpoints?: Partial<Record<"rooms" | "my_rooms", string>>,
+    private readonly options?: HttpClientOptions,
   ) {
+    this.resolved = resolveHttpOptions(fetchImpl, options);
     this.baseUrl = baseUrl.replace(/\/$/, "");
     this.roomsUrl = (endpoints?.rooms ?? `${this.baseUrl}/v1/rooms`).replace(
       /\/$/,
@@ -264,11 +650,17 @@ export class DiscourseClient {
   static async discover(
     origin: string,
     fetchImpl: FetchLike = fetch,
+    options?: HttpClientOptions,
   ): Promise<DiscourseClient> {
-    const client = new DiscourseClient(origin, fetchImpl);
+    const client = new DiscourseClient(origin, fetchImpl, undefined, options);
     try {
       const discovery = await client.protocol();
-      return new DiscourseClient(origin, fetchImpl, discovery.endpoints);
+      return new DiscourseClient(
+        origin,
+        fetchImpl,
+        discovery.endpoints,
+        options,
+      );
     } catch {
       // Discovery is optional; invalid or missing discovery falls back to default paths.
     }
@@ -280,6 +672,7 @@ export class DiscourseClient {
   }: { allowCrossOrigin?: boolean } = {}): Promise<DiscourseProtocolDiscovery> {
     return readDiscovery(
       this.fetchImpl,
+      this.resolved,
       this.baseUrl,
       DISCOURSE_PROTOCOL,
       allowCrossOrigin,
@@ -299,6 +692,7 @@ export class DiscourseClient {
   async publicRooms(
     options: PublicRoomsOptions = {},
   ): Promise<ListResponse<RoomResponse>> {
+    validatePaginationInput(options.limit, options.cursor);
     return this.getJson(
       addQuery(this.roomsUrl, {
         status: options.status,
@@ -318,6 +712,7 @@ export class DiscourseClient {
     jwt: string,
     options: MyRoomsOptions = {},
   ): Promise<ListResponse<RoomResponse>> {
+    validatePaginationInput(options.limit, options.cursor);
     return this.getJson(
       addQuery(this.myRoomsUrl, {
         status: options.status,
@@ -353,6 +748,7 @@ export class DiscourseClient {
     jwt: string,
     options: JoinRequestsOptions = {},
   ): Promise<ListResponse<RoomJoinRequest>> {
+    validatePaginationInput(options.limit, options.cursor);
     return this.getJson(
       addQuery(`${this.roomUrl(roomId)}/join-requests`, {
         status: options.status,
@@ -388,6 +784,16 @@ export class DiscourseClient {
     roomId: string,
     options: RoomEventsOptions = {},
   ): Promise<RoomEventsResponse> {
+    validatePaginationInput(options.limit, options.cursor);
+    if (
+      options.afterSeq !== undefined &&
+      (!Number.isSafeInteger(options.afterSeq) || options.afterSeq < 0)
+    ) {
+      throw protocolError(
+        "invalid_request",
+        "afterSeq must be a nonnegative safe integer",
+      );
+    }
     return this.getJson(
       addQuery(`${this.roomUrl(roomId)}/events`, {
         after_seq: options.afterSeq,
@@ -429,36 +835,36 @@ export class DiscourseClient {
     return this.getJson(`${this.roomUrl(roomId)}/archive`);
   }
 
-  private async getJson<T>(url: string, jwt?: string): Promise<T> {
-    const response = await this.fetchImpl(url, {
-      headers: this.authHeaders(url, jwt),
-    });
-    return readProtocolJson<T>(response);
+  private getJson<T>(url: string, jwt?: string): Promise<T> {
+    return performJsonRequest<T>(
+      this.fetchImpl,
+      this.resolved,
+      url,
+      "GET",
+      this.authHeaders(url, jwt),
+    );
   }
 
-  private async postJson<T>(url: string, body: unknown): Promise<T> {
-    const response = await this.fetchImpl(url, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(body),
-    });
-    return readProtocolJson<T>(response);
+  private postJson<T>(url: string, body: unknown): Promise<T> {
+    return performJsonRequest<T>(
+      this.fetchImpl,
+      this.resolved,
+      url,
+      "POST",
+      undefined,
+      body,
+    );
   }
 
-  private async putJson<T>(
-    url: string,
-    body: unknown,
-    jwt?: string,
-  ): Promise<T> {
-    const response = await this.fetchImpl(url, {
-      method: "PUT",
-      headers: {
-        "content-type": "application/json",
-        ...this.authHeaders(url, jwt),
-      },
-      body: JSON.stringify(body),
-    });
-    return readProtocolJson<T>(response);
+  private putJson<T>(url: string, body: unknown, jwt?: string): Promise<T> {
+    return performJsonRequest<T>(
+      this.fetchImpl,
+      this.resolved,
+      url,
+      "PUT",
+      this.authHeaders(url, jwt),
+      body,
+    );
   }
 
   private authHeaders(
@@ -489,12 +895,15 @@ export class DelegationClient {
   private readonly delegationsUrl: string;
   /** The query endpoint this client uses: discovered, or the RECOMMENDED default. */
   readonly queryUrl: string;
+  private readonly resolved: ResolvedHttpOptions;
 
   constructor(
     private readonly baseUrl: string,
     private readonly fetchImpl: FetchLike = fetch,
     endpoints?: Partial<DelegationServiceEndpoints>,
+    options?: HttpClientOptions,
   ) {
+    this.resolved = resolveHttpOptions(fetchImpl, options);
     const base = baseUrl.replace(/\/$/, "");
     this.delegationsUrl = (
       endpoints?.delegations ?? `${base}/v1/delegations`
@@ -509,11 +918,17 @@ export class DelegationClient {
   static async discover(
     origin: string,
     fetchImpl: FetchLike = fetch,
+    options?: HttpClientOptions,
   ): Promise<DelegationClient> {
-    const client = new DelegationClient(origin, fetchImpl);
+    const client = new DelegationClient(origin, fetchImpl, undefined, options);
     try {
       const discovery = await client.protocol();
-      return new DelegationClient(origin, fetchImpl, discovery.endpoints);
+      return new DelegationClient(
+        origin,
+        fetchImpl,
+        discovery.endpoints,
+        options,
+      );
     } catch {
       // Discovery is optional; invalid or missing discovery falls back to default paths.
     }
@@ -523,6 +938,7 @@ export class DelegationClient {
   async protocol(): Promise<DelegationServiceDiscovery> {
     return readDiscovery(
       this.fetchImpl,
+      this.resolved,
       this.baseUrl.replace(/\/$/, ""),
       DELEGATION_PROTOCOL,
     );
@@ -558,6 +974,7 @@ export class DelegationClient {
     cursor?: string,
   ): Promise<DelegationEventsResponse> {
     validateDelegationId(delegationId);
+    validatePaginationInput(undefined, cursor);
     return this.getJson(
       addQuery(`${this.delegationsUrl}/${delegationId}/events`, { cursor }),
     );
@@ -648,27 +1065,46 @@ export class DelegationClient {
     validateDelegationQueryRequest(request, {
       allowEnumeration: jwt !== undefined,
     });
-    const response = await this.fetchImpl(queryUrl, {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        ...(jwt ? { authorization: `Bearer ${jwt}` } : {}),
-      },
-      body: JSON.stringify(request),
-    });
-    return readProtocolJson<DelegationQueryResponse>(response);
+    return performJsonRequest<DelegationQueryResponse>(
+      this.fetchImpl,
+      this.resolved,
+      queryUrl,
+      "POST",
+      jwt ? { authorization: `Bearer ${jwt}` } : undefined,
+      request,
+    );
   }
 
   private async readPrincipal(
     url: string,
   ): Promise<{ document: PrincipalDocument; resolvedUrl: string }> {
+    const maxBytes = Math.min(
+      this.resolved.maxResponseBytes,
+      MAX_PRINCIPAL_DOCUMENT_BYTES,
+    );
     for (let redirects = 0; ; redirects++) {
-      if (new URL(url).protocol !== "https:")
+      let parsed: URL;
+      try {
+        parsed = new URL(url);
+      } catch {
         throw new Error("principal resolution requires HTTPS");
+      }
+      if (
+        parsed.protocol !== "https:" ||
+        parsed.username !== "" ||
+        parsed.password !== "" ||
+        parsed.hash !== ""
+      )
+        throw new Error("principal resolution requires HTTPS");
+      const checked = checkOutboundUrl(url, this.resolved);
+      if (checked instanceof Promise) await checked;
       const response = await this.fetchImpl(url, {
         headers: { accept: "application/json" },
         redirect: "manual",
-        signal: AbortSignal.timeout(PRINCIPAL_TIMEOUT_MS),
+        ...(this.resolved.useTransportDefaults
+          ? { credentials: "omit", referrerPolicy: "no-referrer" }
+          : {}),
+        signal: AbortSignal.timeout(this.resolved.timeoutMs),
       });
       if (response.status >= 300 && response.status < 400) {
         const location = response.headers.get("location");
@@ -679,13 +1115,22 @@ export class DelegationClient {
       }
       const document = await readBoundedJson<PrincipalDocument>(
         response,
-        MAX_PRINCIPAL_DOCUMENT_BYTES,
+        maxBytes,
       );
       const resolvedUrl = response.url || url;
+      const parsedResolved = new URL(resolvedUrl);
+      const parsedId =
+        typeof document?.id === "string" ? new URL(document.id) : undefined;
       if (
-        new URL(resolvedUrl).protocol !== "https:" ||
-        typeof document?.id !== "string" ||
-        new URL(document.id).protocol !== "https:"
+        parsedResolved.protocol !== "https:" ||
+        parsedResolved.username !== "" ||
+        parsedResolved.password !== "" ||
+        parsedResolved.hash !== "" ||
+        !parsedId ||
+        parsedId.protocol !== "https:" ||
+        parsedId.username !== "" ||
+        parsedId.password !== "" ||
+        parsedId.hash !== ""
       )
         throw new Error("invalid principal HTTPS URL");
       // Copies contribute only the canonical ID, never authority fields.
@@ -694,18 +1139,19 @@ export class DelegationClient {
     }
   }
 
-  private async getJson<T>(url: string): Promise<T> {
-    const response = await this.fetchImpl(url);
-    return readProtocolJson<T>(response);
+  private getJson<T>(url: string): Promise<T> {
+    return performJsonRequest<T>(this.fetchImpl, this.resolved, url, "GET");
   }
 
-  private async postJson<T>(url: string, body: unknown): Promise<T> {
-    const response = await this.fetchImpl(url, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(body),
-    });
-    return readProtocolJson<T>(response);
+  private postJson<T>(url: string, body: unknown): Promise<T> {
+    return performJsonRequest<T>(
+      this.fetchImpl,
+      this.resolved,
+      url,
+      "POST",
+      undefined,
+      body,
+    );
   }
 }
 
@@ -735,15 +1181,7 @@ function addQuery(
 }
 
 export async function readProtocolJson<T>(response: Response): Promise<T> {
-  if (!response.ok) {
-    const text = await response.text();
-    throw new HttpResponseError(
-      response.status,
-      text,
-      response.headers?.get?.(MAX_NONCE_HEADER) ?? undefined,
-    );
-  }
-  return parseProtocolBytes<T>(await response.arrayBuffer());
+  return readBoundedJson<T>(response, DEFAULT_MAX_RESPONSE_BYTES);
 }
 
 function parseProtocolBytes<T>(bytes: ArrayBuffer | Uint8Array): T {
@@ -758,17 +1196,16 @@ function parseProtocolBytes<T>(bytes: ArrayBuffer | Uint8Array): T {
   return parseStrictJson(text) as T;
 }
 
-/** Like {@link readProtocolJson}, but rejects a body over `limit` bytes. */
-async function readBoundedJson<T>(
+/** Streams up to `limit` bytes from `response`, cancelling the body stream immediately if exceeded. */
+export async function readBoundedBytes(
   response: Response,
   limit: number,
-): Promise<T> {
+): Promise<Uint8Array> {
   const tooLarge = () =>
     protocolError("payload_too_large", `response exceeds ${limit} bytes`);
   const declared = response.headers?.get?.("content-length");
   if (declared != null && Number(declared) > limit) throw tooLarge();
-  let bytes: Uint8Array;
-  const reader = response.body?.getReader();
+  const reader = response.body?.getReader?.();
   if (reader) {
     const chunks: Uint8Array[] = [];
     let count = 0;
@@ -786,16 +1223,40 @@ async function readBoundedJson<T>(
     } finally {
       reader.releaseLock();
     }
-    bytes = new Uint8Array(count);
+    const bytes = new Uint8Array(count);
     let at = 0;
     for (const chunk of chunks) {
       bytes.set(chunk, at);
       at += chunk.length;
     }
-  } else {
-    bytes = new Uint8Array(await response.arrayBuffer());
-    if (bytes.length > limit) throw tooLarge();
+    return bytes;
   }
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  if (bytes.length > limit) throw tooLarge();
+  return bytes;
+}
+
+/** Like {@link readProtocolJson}, but rejects a body over `limit` bytes. */
+export async function readBoundedJson<T>(
+  response: Response,
+  limit: number,
+): Promise<T> {
+  if (!response.ok && !response.body?.getReader && typeof response.text === "function") {
+    const declared = response.headers?.get?.("content-length");
+    if (declared != null && Number(declared) > limit) {
+      throw protocolError("payload_too_large", `response exceeds ${limit} bytes`);
+    }
+    const text = await response.text();
+    if (new TextEncoder().encode(text).byteLength > limit) {
+      throw protocolError("payload_too_large", `response exceeds ${limit} bytes`);
+    }
+    throw new HttpResponseError(
+      response.status,
+      text,
+      response.headers?.get?.(MAX_NONCE_HEADER) ?? undefined,
+    );
+  }
+  const bytes = await readBoundedBytes(response, limit);
   if (!response.ok) {
     throw new HttpResponseError(
       response.status,
@@ -841,12 +1302,15 @@ export class KnowledgeClient {
   readonly service: string;
   private readonly endpoints: KnowledgeEndpoints;
   private readonly metadata?: KnowledgeDiscovery;
+  private readonly resolved: ResolvedHttpOptions;
   constructor(
     service: string,
     private readonly fetchImpl: FetchLike = fetch,
     discovery?: KnowledgeDiscovery,
+    private readonly options?: HttpClientOptions,
   ) {
     validateOrigin(service);
+    this.resolved = resolveHttpOptions(fetchImpl, options);
     this.service = service;
     if (discovery !== undefined) validateKnowledgeDiscovery(discovery, service);
     this.metadata =
@@ -861,14 +1325,18 @@ export class KnowledgeClient {
   static async discover(
     service: string,
     fetchImpl: FetchLike = fetch,
+    options?: HttpClientOptions,
   ): Promise<KnowledgeClient> {
-    const initial = new KnowledgeClient(service, fetchImpl);
+    const initial = new KnowledgeClient(service, fetchImpl, undefined, options);
     const discovery = await initial.protocol();
-    return new KnowledgeClient(service, fetchImpl, discovery);
+    return new KnowledgeClient(service, fetchImpl, discovery, options);
   }
   async protocol(): Promise<KnowledgeDiscovery> {
     const value = await this.request(
       `${this.service}/.well-known/agent-knowledge`,
+      undefined,
+      undefined,
+      Math.min(this.resolved.maxResponseBytes, MAX_DISCOVERY_DOCUMENT_BYTES),
     );
     validateKnowledgeDiscovery(value, this.service);
     return value;
@@ -957,14 +1425,19 @@ export class KnowledgeClient {
     url: string,
     body?: unknown,
     jwt?: string,
+    maxBytes = this.resolved.maxResponseBytes,
   ): Promise<unknown> {
-    if (new URL(url).origin !== this.service)
+    const checked = checkOutboundUrl(url, this.resolved);
+    const parsed = checked instanceof Promise ? await checked : checked;
+    if (parsed.origin !== this.service)
       throw protocolError("invalid_request", "cross-origin endpoint");
     if (jwt !== undefined) verifyRequestJwt(jwt, { audience: this.service });
     const response = await this.fetchImpl(url, {
       method: body === undefined ? "GET" : "POST",
       redirect: "error",
       credentials: "omit",
+      referrerPolicy: "no-referrer",
+      signal: AbortSignal.timeout(this.resolved.timeoutMs),
       headers: {
         accept: "application/json",
         ...(body === undefined ? {} : { "content-type": "application/json" }),
@@ -972,15 +1445,20 @@ export class KnowledgeClient {
       },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     });
-    if (response.url && new URL(response.url).origin !== this.service)
+    if (
+      response.redirected ||
+      (response.status >= 300 && response.status < 400) ||
+      (response.url && new URL(response.url).origin !== this.service)
+    )
       throw protocolError(
         "invalid_response",
-        "response came from another origin",
+        "response came from another origin or redirected",
       );
+    const bytes = await readBoundedBytes(response, maxBytes);
     if (!response.ok)
       throw new HttpResponseError(
         response.status,
-        await response.text(),
+        new TextDecoder().decode(bytes),
         response.headers.get(MAX_NONCE_HEADER) ?? undefined,
       );
     if (response.status !== 200)
@@ -988,7 +1466,6 @@ export class KnowledgeClient {
         "invalid_response",
         "Knowledge success requires HTTP 200",
       );
-    const bytes = await response.arrayBuffer();
     try {
       return parseProtocolBytes(bytes);
     } catch {
@@ -1002,17 +1479,33 @@ export class KnowledgeClient {
 
 async function readDiscovery<T>(
   fetchImpl: FetchLike,
+  resolved: ResolvedHttpOptions,
   base: string,
   expectedProtocol: string,
   allowCrossOrigin = false,
 ): Promise<T> {
   const [name] = expectedProtocol.split("/");
-  const response = await fetchImpl(`${base}/.well-known/${name}`);
+  const discoveryUrl = `${base}/.well-known/${name}`;
+  const checked = checkOutboundUrl(discoveryUrl, resolved);
+  if (checked instanceof Promise) await checked;
+  const init = buildRequestInit(resolved, "GET");
+  const response = init
+    ? await fetchImpl(discoveryUrl, init)
+    : await fetchImpl(discoveryUrl);
+  if (
+    response.redirected ||
+    (response.status >= 300 && response.status < 400)
+  ) {
+    throw protocolError("invalid_response", "discovery redirect refused");
+  }
   const expectedOrigin = serviceOrigin(base);
   if (response.url && serviceOrigin(response.url) !== expectedOrigin) {
     throw protocolError("invalid_response", "discovery origin mismatch");
   }
-  const document = await readProtocolJson<DiscoveryDocument>(response);
+  const document = await readBoundedJson<DiscoveryDocument>(
+    response,
+    Math.min(resolved.maxResponseBytes, MAX_DISCOVERY_DOCUMENT_BYTES),
+  );
   if (
     document?.protocol !== expectedProtocol ||
     document.service !== expectedOrigin
@@ -1040,6 +1533,15 @@ async function readDiscovery<T>(
       endpoint.includes("?") ||
       endpoint.includes("#")
     ) {
+      throw protocolError("invalid_response", "invalid discovery endpoint");
+    }
+    let parsedEndpoint: URL;
+    try {
+      parsedEndpoint = new URL(endpoint);
+    } catch {
+      throw protocolError("invalid_response", "invalid discovery endpoint");
+    }
+    if (parsedEndpoint.username !== "" || parsedEndpoint.password !== "") {
       throw protocolError("invalid_response", "invalid discovery endpoint");
     }
     const endpointOrigin = serviceOrigin(endpoint);

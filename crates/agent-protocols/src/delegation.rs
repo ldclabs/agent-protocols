@@ -164,7 +164,7 @@ pub struct PrincipalDocument {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegation_service: Option<String>,
     pub updated_at: i64,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(default, flatten)]
     pub extra: BTreeMap<String, Value>,
 }
 

@@ -707,6 +707,9 @@ export class MailCardCache {
       }
     }
   }
+  static fromSnapshot(snapshot: MailCardCacheSnapshot): MailCardCache {
+    return new MailCardCache(snapshot);
+  }
   private id(owner: string, mailbox: string): string {
     return owner + ":" + mailbox;
   }
@@ -808,12 +811,18 @@ export class MailKeyring {
       })),
     };
   }
+  snapshot(): MailKeyringSnapshot {
+    return this.exportSnapshot();
+  }
   static restore(snapshot: MailKeyringSnapshot): MailKeyring {
     requireMail(snapshot.version === 1, "invalid_request");
     const r = new MailKeyring(snapshot.owner);
     for (const x of snapshot.entries)
       r.add(x.card, MailEncryptionKey.fromBytes(decodeMailBytes(x.secret, 32)));
     return r;
+  }
+  static fromSnapshot(snapshot: MailKeyringSnapshot): MailKeyring {
+    return MailKeyring.restore(snapshot);
   }
   prune(now = Date.now()): void {
     safeTime(now);
@@ -864,11 +873,36 @@ export class MailInbox {
         snapshot.version === 1 && snapshot.owner === keyring.owner,
         "invalid_request",
       );
-      for (const [id, expires, digest] of snapshot.accepted)
-        this.accepted.set(id, { expires, digest });
+      const rawAccepted = snapshot.accepted as unknown;
+      if (Array.isArray(rawAccepted)) {
+        for (const [id, expires, digest] of rawAccepted as [
+          string,
+          number,
+          string,
+        ][])
+          this.accepted.set(id, { expires, digest });
+      } else if (rawAccepted && typeof rawAccepted === "object") {
+        for (const [id, pair] of Object.entries(
+          rawAccepted as Record<string, [number, string]>,
+        )) {
+          requireMail(
+            Array.isArray(pair) && pair.length === 2,
+            "invalid_request",
+          );
+          this.accepted.set(id, { expires: pair[0], digest: pair[1] });
+        }
+      } else {
+        requireMail(false, "invalid_request");
+      }
       for (const sender of snapshot.blocked_senders)
         this.setSenderBlocked(sender, true);
     }
+  }
+  static fromSnapshot(
+    keyring: MailKeyring,
+    snapshot: MailInboxSnapshot,
+  ): MailInbox {
+    return new MailInbox(keyring, snapshot);
   }
   setSenderBlocked(sender: string, blocked = true): void {
     validateAgentId(sender);
@@ -1159,6 +1193,12 @@ export class MailRelayStore {
         this.boxes.set(m.current.envelope.event.payload.mailbox_id, box);
       }
     }
+  }
+  static fromSnapshot(
+    snapshot: MailRelaySnapshot,
+    options: Omit<MailRelayOptions, "snapshot"> = {},
+  ): MailRelayStore {
+    return new MailRelayStore(snapshot.origin, { ...options, snapshot });
   }
   snapshot(): MailRelaySnapshot {
     return {

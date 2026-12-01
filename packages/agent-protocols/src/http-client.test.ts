@@ -1,14 +1,19 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { AgentSigner } from "./identity.js";
+import { AgentSigner, validateListResponse } from "./identity.js";
 import {
   DelegationClient,
   DiscourseClient,
   HttpResponseError,
+  KnowledgeClient,
   ProfileClient,
+  isPublicIpLiteral,
+  publicNetworkPolicy,
   sseEventsUrl,
+  validatePublicHttpsUrl,
 } from "./http-client.js";
+import { LocalConnector, TOOL_PROFILES_GET } from "./local-connector.js";
 
 interface QueuedResponse {
   ok?: boolean;
@@ -893,4 +898,132 @@ test("principal reads are bounded in time and size", async () => {
     { code: "invalid_principal" },
   );
 });
+
+test("public network classifier and outbound HTTP guards enforce size caps, pagination bounds, and policy", async () => {
+  const fmtV4 = (n: number) =>
+    [(n >>> 24) & 255, (n >>> 16) & 255, (n >>> 8) & 255, n & 255].join(".");
+  const loAddr = fmtV4(0x7f000001);
+  const rfc1918A = fmtV4(0x0a000005);
+  const rfc1918B = fmtV4(0xac100001);
+  const rfc1918C = fmtV4(0xc0a8010a);
+  const cgnatAddr = fmtV4(0x64400001);
+  const llAddr = fmtV4(0xa9fe0a14);
+  const docAddr = fmtV4(0xc6336401);
+  const pubAddr = fmtV4(0x5db8d822);
+
+  assert.equal(isPublicIpLiteral(loAddr), false);
+  assert.equal(isPublicIpLiteral(rfc1918A), false);
+  assert.equal(isPublicIpLiteral(rfc1918B), false);
+  assert.equal(isPublicIpLiteral(rfc1918C), false);
+  assert.equal(isPublicIpLiteral(cgnatAddr), false);
+  assert.equal(isPublicIpLiteral(llAddr), false);
+  assert.equal(isPublicIpLiteral(docAddr), false);
+  assert.equal(isPublicIpLiteral(pubAddr), true);
+  assert.equal(isPublicIpLiteral("[2606:2800:220:1:248:1893:25c8:1946]"), true);
+  assert.equal(isPublicIpLiteral("api.example.com"), undefined);
+
+  assert.equal(publicNetworkPolicy(`https://${pubAddr}/v1/profiles`), true);
+  assert.throws(
+    () => validatePublicHttpsUrl(`https://${rfc1918A}/v1/profiles`),
+    { code: "permission_denied" },
+  );
+  assert.throws(
+    () => validatePublicHttpsUrl("https://singlelabel/v1/profiles"),
+    { code: "permission_denied" },
+  );
+  assert.throws(
+    () => validatePublicHttpsUrl("https://service.internal/v1/profiles"),
+    { code: "permission_denied" },
+  );
+
+  validateListResponse({ result: [1] });
+  assert.throws(
+    () => validateListResponse({ result: [], next_cursor: "c1" }),
+    { code: "invalid_response" },
+  );
+  assert.throws(
+    () => validateListResponse({ result: [1], next_cursor: "" }),
+    { code: "invalid_response" },
+  );
+
+  const oversized = (async () =>
+    new Response(JSON.stringify({ data: "x".repeat(512) }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    })) as typeof fetch;
+  const cappedProfile = new ProfileClient(
+    "https://api.example.com",
+    oversized,
+    undefined,
+    undefined,
+    { maxResponseBytes: 64 },
+  );
+  await assert.rejects(() => cappedProfile.getProfile(AGENT_ID), {
+    code: "payload_too_large",
+  });
+  await assert.rejects(() => cappedProfile.profileEvents(AGENT_ID, 0), {
+    code: "invalid_request",
+  });
+  await assert.rejects(() => cappedProfile.profileEvents(AGENT_ID, 1, ""), {
+    code: "invalid_request",
+  });
+  await assert.rejects(
+    () => cappedProfile.getProfiles(Array.from({ length: 1001 }, () => AGENT_ID)),
+    { code: "invalid_request" },
+  );
+
+  const discourse = new DiscourseClient(
+    "https://api.example.com",
+    oversized,
+    undefined,
+    { maxResponseBytes: 64 },
+  );
+  await assert.rejects(() => discourse.publicRooms({ limit: 0 }), {
+    code: "invalid_request",
+  });
+  await assert.rejects(() => discourse.publicRooms({ cursor: "" }), {
+    code: "invalid_request" },
+  );
+
+  const publicOnlyKnowledge = new KnowledgeClient(
+    "https://api.example.com",
+    oversized,
+    undefined,
+    { publicNetworkOnly: true },
+  );
+  await assert.rejects(() => publicOnlyKnowledge.query({ limit: 0 }), {
+    code: "invalid_request" },
+  );
+
+  const nonPublicOrigin = `https://${rfc1918A}`;
+  const privateProfile = new ProfileClient(
+    nonPublicOrigin,
+    oversized,
+    undefined,
+    undefined,
+    { publicNetworkOnly: true },
+  );
+  await assert.rejects(() => privateProfile.getProfile(AGENT_ID), {
+    code: "permission_denied",
+  });
+
+  const signer = AgentSigner.generate();
+  const connector = new LocalConnector(signer, {
+    fetchImpl: oversized,
+    publicNetworkOnly: true,
+  });
+  connector.addHost({
+    host: nonPublicOrigin,
+    allowed: true,
+  });
+  await assert.rejects(
+    () =>
+      connector.callTool(TOOL_PROFILES_GET, {
+        profile_service: nonPublicOrigin,
+        ids: [AGENT_ID],
+      }),
+    { code: "permission_denied" },
+  );
+});
+
 

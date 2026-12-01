@@ -363,6 +363,12 @@ export class ProfileCache {
         this.observe(envelope, envelope.event.actor);
     }
   }
+  static fromSnapshot(snapshot: {
+    version: number;
+    profiles: Envelope<ProfileUpdatePayload>[];
+  }): ProfileCache {
+    return new ProfileCache(snapshot);
+  }
   observe(
     envelope: Envelope<ProfileUpdatePayload>,
     owner: AgentId,

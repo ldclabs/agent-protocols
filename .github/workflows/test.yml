@@ -21,13 +21,24 @@ jobs:
       - name: Install Python dependencies
         run: |
           python3 -m pip install --upgrade pip
-          python3 -m pip install -e './python/agent-protocols[test]'
-      - name: Run tests
+          python3 -m pip install -e './python/agent-protocols[http,test]'
+      - name: Check repository consistency and generated artifacts
+        run: python3 scripts/check_consistency.py
+      - name: Check Rust formatting and feature matrix
         run: |
           rustup update --no-self-update stable
+          rustup component add rustfmt clippy
+          cargo fmt --all -- --check
+          cargo check -p agent-protocols --no-default-features
+          cargo check -p agent-protocols --no-default-features --features http-client
+          cargo check -p agent-protocols --no-default-features --features local-connector
           cargo clippy --all-targets --all-features
+      - name: Run Rust, TypeScript, Python, and cross-SDK interop tests
+        run: |
+          cargo test --workspace --no-default-features
           cargo test --workspace --all-features -- --nocapture
-          pnpm -r test
           pnpm -r build
+          pnpm -r test
           python3 -m pytest python/agent-protocols/tests
           python3 tests/mail_interop.py
+          python3 tests/protocol_interop.py

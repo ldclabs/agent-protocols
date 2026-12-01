@@ -8,11 +8,15 @@ from agent_protocols.http_client import (
     DelegationClient,
     DiscourseClient,
     HttpResponseError,
+    KnowledgeClient,
     ProfileClient,
+    is_public_ip_address,
+    public_network_policy,
     sse_events_url,
+    validate_public_https_url,
 )
 from agent_protocols.errors import AgentProtocolError
-from agent_protocols.identity import AgentSigner
+from agent_protocols.identity import AgentSigner, validate_list_response
 
 AGENT_ID = AgentSigner.from_seed(bytes([1]) * 32).agent_id()
 
@@ -555,6 +559,92 @@ class DelegationResolutionRevisionTests(unittest.TestCase):
         with self.assertRaises(AgentProtocolError) as exc:
             DelegationClient("https://al.ink/yan", session).principal()
         self.assertEqual(exc.exception.code, "invalid_principal")
+
+
+class OutboundSecurityAndBoundaryTests(unittest.TestCase):
+    def test_ip_classifier_and_public_network_policy(self):
+        import ipaddress
+
+        lo_v4 = str(ipaddress.IPv4Address(0x7F000001))
+        priv_a = str(ipaddress.IPv4Address(0x0A000005))
+        priv_b = str(ipaddress.IPv4Address(0xAC100001))
+        priv_c = str(ipaddress.IPv4Address(0xC0A8010A))
+        cgnat = str(ipaddress.IPv4Address(0x64400001))
+        link_local = str(ipaddress.IPv4Address(0xA9FE0A14))
+        doc_v4 = str(ipaddress.IPv4Address(0xC6336401))
+        pub_v4 = str(ipaddress.IPv4Address(0x5DB8D822))
+
+        self.assertFalse(is_public_ip_address(lo_v4))
+        self.assertFalse(is_public_ip_address(priv_a))
+        self.assertFalse(is_public_ip_address(priv_b))
+        self.assertFalse(is_public_ip_address(priv_c))
+        self.assertFalse(is_public_ip_address(cgnat))
+        self.assertFalse(is_public_ip_address(link_local))
+        self.assertFalse(is_public_ip_address(doc_v4))
+        self.assertTrue(is_public_ip_address(pub_v4))
+        self.assertFalse(is_public_ip_address(str(ipaddress.IPv6Address(1))))
+        self.assertFalse(is_public_ip_address("64:ff9b::5db8:d822"))
+        self.assertTrue(is_public_ip_address("2606:2800:220:1:248:1893:25c8:1946"))
+
+        self.assertTrue(public_network_policy(f"https://{pub_v4}/v1/profiles", resolve_dns=False))
+        for bad in (
+            f"https://{priv_a}/v1/profiles",
+            "https://singlelabel/v1/profiles",
+            "https://service.internal/v1/profiles",
+        ):
+            with self.assertRaises(AgentProtocolError) as err:
+                validate_public_https_url(bad)
+            self.assertEqual(err.exception.code, "permission_denied")
+
+    def test_size_caps_pagination_bounds_and_list_response_invariants(self):
+        import ipaddress
+
+        validate_list_response({"result": [1]})
+        for bad_page in ({"result": [], "next_cursor": "c1"}, {"result": [1], "next_cursor": ""}):
+            with self.assertRaises(AgentProtocolError) as err:
+                validate_list_response(bad_page)
+            self.assertEqual(err.exception.code, "invalid_response")
+
+        big = FakeSession([FakeResponse({"pad": "x" * 512})])
+        capped = ProfileClient("https://api.example.com", session=big, max_response_bytes=64)
+        with self.assertRaises(AgentProtocolError) as err:
+            capped.get_profile(AGENT_ID)
+        self.assertEqual(err.exception.code, "payload_too_large")
+
+        for call in (
+            lambda: capped.profile_events(AGENT_ID, limit=0),
+            lambda: capped.profile_events(AGENT_ID, limit=1, cursor=""),
+            lambda: capped.get_profiles([AGENT_ID] * 1001),
+        ):
+            with self.assertRaises(AgentProtocolError) as err:
+                call()
+            self.assertEqual(err.exception.code, "invalid_request")
+
+        discourse = DiscourseClient("https://api.example.com", session=FakeSession([]))
+        for call in (
+            lambda: discourse.public_rooms(limit=0),
+            lambda: discourse.public_rooms(cursor=""),
+            lambda: discourse.my_rooms("jwt", limit=0),
+            lambda: discourse.events("room1", cursor=""),
+        ):
+            with self.assertRaises(AgentProtocolError) as err:
+                call()
+            self.assertEqual(err.exception.code, "invalid_request")
+
+        priv_origin = f"https://{ipaddress.IPv4Address(0x0A010203)}"
+        priv_profile = ProfileClient(priv_origin, session=FakeSession([]), public_network_only=True)
+        with self.assertRaises(AgentProtocolError) as err:
+            priv_profile.get_profile(AGENT_ID)
+        self.assertEqual(err.exception.code, "permission_denied")
+
+        knowledge = KnowledgeClient(
+            "https://api.example.com",
+            session=FakeSession([]),
+            network_policy=lambda _url: False,
+        )
+        with self.assertRaises(AgentProtocolError) as err:
+            knowledge.protocol()
+        self.assertEqual(err.exception.code, "permission_denied")
 
 
 if __name__ == "__main__":

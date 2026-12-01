@@ -555,7 +555,8 @@ impl LocalConnector {
 
     fn mail_client(&self, route: &str) -> Result<MailClient> {
         self.require_allowed_host(route)?;
-        MailClient::with_client(route, self.http.clone())
+        Ok(MailClient::with_client(route, self.http.clone())?
+            .with_optional_network_policy(self.network_policy.clone()))
     }
 
     /// Reads the card from an allowed route — the given routes, or the pinned

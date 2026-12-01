@@ -269,9 +269,19 @@ impl MailInbox {
         if value["owner"] != keyring.owner.as_str() {
             return Err(fail("invalid_request", "inbox owner mismatch"));
         }
+        let mut accepted = BTreeMap::new();
+        if let Some(entries) = value["accepted"].as_array() {
+            for item in entries {
+                let (key, expires, digest): (String, i64, String) =
+                    serde_json::from_value(item.clone())?;
+                accepted.insert(key, (expires, digest));
+            }
+        } else {
+            accepted = serde_json::from_value(value["accepted"].clone())?;
+        }
         Ok(Self {
             keyring,
-            accepted: serde_json::from_value(value["accepted"].clone())?,
+            accepted,
             blocked_senders: serde_json::from_value(value["blocked_senders"].clone())?,
         })
     }

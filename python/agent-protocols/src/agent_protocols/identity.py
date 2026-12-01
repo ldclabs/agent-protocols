@@ -224,7 +224,7 @@ class NonceStore(Protocol):
 class MemoryNonceStore:
     def __init__(self) -> None:
         self._records: dict[AgentId, tuple[int, int]] = {}
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
 
     def check_and_update(self, actor: AgentId, nonce: int, now_ms: int, ttl_ms: int) -> int:
         validate_nonce(nonce)
@@ -271,15 +271,18 @@ class ClientNonceManager:
     def __init__(self, next_nonce: int = 1) -> None:
         validate_nonce(next_nonce)
         self._next_nonce = next_nonce
+        self._lock = threading.RLock()
 
     def peek(self) -> int:
-        return self._next_nonce
+        with self._lock:
+            return self._next_nonce
 
     def next_nonce(self, created_at: int | None = None) -> int:
-        nonce = created_at if created_at is not None and created_at > self._next_nonce else self._next_nonce
-        validate_nonce(nonce)
-        self._next_nonce = nonce + 1
-        return nonce
+        with self._lock:
+            nonce = created_at if created_at is not None and created_at > self._next_nonce else self._next_nonce
+            validate_nonce(nonce)
+            self._next_nonce = nonce + 1
+            return nonce
 
     def observe_max_nonce(self, max_nonce: int | str | None, now_ms: int | None = None) -> None:
         """Applies a ``Max-Seen-Nonce`` header. A proposed next nonce more than
@@ -298,12 +301,13 @@ class ClientNonceManager:
         parsed = max_nonce
         validate_nonce(parsed)
         now = now_ms if now_ms is not None else unix_ms()
-        if parsed + 1 > max(self._next_nonce, now) + MAX_NONCE_JUMP or parsed >= MAX_SAFE_NONCE:
-            raise AgentProtocolError(
-                "invalid_nonce", f"Max-Seen-Nonce {parsed} jumps too far beyond the local sequence"
-            )
-        if parsed >= self._next_nonce:
-            self._next_nonce = parsed + 1
+        with self._lock:
+            if parsed + 1 > max(self._next_nonce, now) + MAX_NONCE_JUMP or parsed >= MAX_SAFE_NONCE:
+                raise AgentProtocolError(
+                    "invalid_nonce", f"Max-Seen-Nonce {parsed} jumps too far beyond the local sequence"
+                )
+            if parsed >= self._next_nonce:
+                self._next_nonce = parsed + 1
 
 
 def create_event(protocol: str, event_type: str, actor: AgentId, created_at: int, nonce: int, payload: Any) -> Event:
@@ -767,3 +771,18 @@ def _valid_event_hash_bytes(event_hash: bytes) -> bytes:
     if len(event_hash) != 32:
         raise AgentProtocolError("invalid_event_hash", f"event hash must be 32 bytes, got {len(event_hash)}")
     return event_hash
+
+
+def validate_list_response(response: Any) -> None:
+    """Validates the shared ``ListResponse`` invariants (Agent Identity Section 8.2):
+    ``result`` must be a list, ``next_cursor`` (when present) must be a non-empty
+    string, and an empty ``result`` page must not carry ``next_cursor``."""
+    if not isinstance(response, dict) or not isinstance(response.get("result"), list):
+        raise AgentProtocolError("invalid_response", "list response requires a result array")
+    if "next_cursor" in response:
+        cursor = response["next_cursor"]
+        if not isinstance(cursor, str) or not cursor:
+            raise AgentProtocolError("invalid_response", "next_cursor must be a non-empty string")
+        if not response["result"]:
+            raise AgentProtocolError("invalid_response", "empty list page must not carry next_cursor")
+

@@ -58,13 +58,19 @@ import {
   withMentions,
 } from "../identity.js";
 import {
+  DEFAULT_HTTP_TIMEOUT_MS,
+  DEFAULT_MAX_RESPONSE_BYTES,
   DelegationClient,
   DiscourseClient,
   FetchLike,
+  HttpClientOptions,
   HttpResponseError,
   KnowledgeClient,
+  MAX_DISCOVERY_DOCUMENT_BYTES,
   ProfileClient,
-  readProtocolJson,
+  readBoundedBytes,
+  readBoundedJson,
+  validatePublicHttpsUrl,
 } from "../http-client.js";
 import {
   KNOWLEDGE_EVENT_TYPES,
@@ -615,7 +621,13 @@ export class DiscoveryCache {
   readonly knowledge = new Map<string, KnowledgeClient>();
 }
 
-export interface LocalConnectorOptions {
+const MAX_EXTERNAL_PACK_BYTES = 1024 * 1024;
+const MAX_ARCHIVE_JSONL_BYTES = 64 * 1024 * 1024;
+const CONNECTOR_BUNDLED_PACKS: Readonly<Record<string, Pack>> = Object.freeze(
+  packMap(CONNECTOR_CATALOG.packs as PackDocument),
+);
+
+export interface LocalConnectorOptions extends HttpClientOptions {
   /** Production hosts must durably save keys, then state, before this callback resolves. Secrets never go to MCP. */
   mailPersistence?: (
     snapshot: LocalConnectorSnapshot,
@@ -635,6 +647,7 @@ export class LocalConnector {
   private readonly fetchImpl: FetchLike;
   private readonly discovery: DiscoveryCache;
   private readonly mailPersistence?: LocalConnectorOptions["mailPersistence"];
+  private readonly httpOptions?: HttpClientOptions;
   /** Agent Mail decryption keys by public key: key-store material, never in the snapshot. */
   private readonly mailKeys = new Map<string, MailEncryptionKey>();
 
@@ -646,6 +659,19 @@ export class LocalConnector {
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.discovery = options.discoveryCache ?? new DiscoveryCache();
     this.mailPersistence = options.mailPersistence;
+    const {
+      timeoutMs,
+      maxResponseBytes,
+      allowUrl,
+      publicNetworkOnly,
+    } = options;
+    this.httpOptions =
+      timeoutMs !== undefined ||
+      maxResponseBytes !== undefined ||
+      allowUrl !== undefined ||
+      publicNetworkOnly !== undefined
+        ? { timeoutMs, maxResponseBytes, allowUrl, publicNetworkOnly }
+        : undefined;
   }
 
   /**
@@ -921,7 +947,7 @@ export class LocalConnector {
   }
 
   private bundledPacks(): Record<string, Pack> {
-    return packMap(CONNECTOR_CATALOG.packs as PackDocument);
+    return { ...CONNECTOR_BUNDLED_PACKS };
   }
 
   private async packsForRecords(
@@ -930,9 +956,7 @@ export class LocalConnector {
     const packs = this.bundledPacks();
     for (const [url, digest] of referencedPacks(records)) {
       if (!this.isAllowedOrigin(url)) continue;
-      const bytes = new Uint8Array(
-        await (await this.connectorResponse(url)).arrayBuffer(),
-      );
+      const bytes = await this.connectorBytes(url, MAX_EXTERNAL_PACK_BYTES);
       verifyPackDigest(bytes, digest);
       const document = readPackDocument(bytes);
       const pack = document.packs.find((p) => p.id === url);
@@ -1132,6 +1156,8 @@ export class LocalConnector {
         try {
           const doc = await this.connectorJson(
             `${origin}/.well-known/${protocol.split("/")[0]}`,
+            undefined,
+            MAX_DISCOVERY_DOCUMENT_BYTES,
           );
           if (
             !isRecord(doc) ||
@@ -1162,17 +1188,83 @@ export class LocalConnector {
     jwt?: string,
   ): Promise<Response> {
     this.requireAllowedOrigin(url);
+    let parsed: URL;
+    try {
+      parsed = new URL(url);
+    } catch {
+      throw protocolError("invalid_url", `invalid URL: ${url}`);
+    }
+    if (
+      (parsed.protocol !== "https:" && parsed.protocol !== "http:") ||
+      parsed.username !== "" ||
+      parsed.password !== "" ||
+      parsed.hash !== ""
+    ) {
+      throw protocolError(
+        "invalid_url",
+        "request URL must be userinfo-free HTTP(S) without fragment",
+      );
+    }
+    if (this.httpOptions?.publicNetworkOnly) {
+      validatePublicHttpsUrl(url);
+    }
+    if (this.httpOptions?.allowUrl && !(await this.httpOptions.allowUrl(url))) {
+      throw protocolError(
+        "permission_denied",
+        "URL denied by local network policy",
+      );
+    }
+    const timeoutMs = this.httpOptions?.timeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS;
     const response = await this.fetchImpl(url, {
       redirect: "error",
+      ...(this.fetchImpl === globalThis.fetch || this.httpOptions !== undefined
+        ? {
+            credentials: "omit",
+            referrerPolicy: "no-referrer",
+            signal: AbortSignal.timeout(timeoutMs),
+          }
+        : {}),
       ...(jwt ? { headers: { authorization: `Bearer ${jwt}` } } : {}),
     });
-    if (!response.ok)
-      throw new HttpResponseError(response.status, await response.text());
+    if (
+      response.redirected ||
+      (response.status >= 300 && response.status < 400)
+    ) {
+      throw protocolError("invalid_response", "unexpected HTTP redirect");
+    }
     return response;
   }
 
-  private async connectorJson(url: string, jwt?: string): Promise<unknown> {
-    return readProtocolJson(await this.connectorResponse(url, jwt));
+  private async connectorBytes(
+    url: string,
+    limit: number,
+    jwt?: string,
+  ): Promise<Uint8Array> {
+    const cap = Math.min(
+      limit,
+      this.httpOptions?.maxResponseBytes ?? limit,
+    );
+    const response = await this.connectorResponse(url, jwt);
+    const bytes = await readBoundedBytes(response, cap);
+    if (!response.ok) {
+      throw new HttpResponseError(
+        response.status,
+        new TextDecoder().decode(bytes),
+      );
+    }
+    return bytes;
+  }
+
+  private async connectorJson(
+    url: string,
+    jwt?: string,
+    limit = DEFAULT_MAX_RESPONSE_BYTES,
+  ): Promise<unknown> {
+    const cap = Math.min(
+      limit,
+      this.httpOptions?.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES,
+    );
+    return readBoundedJson(await this.connectorResponse(url, jwt), cap);
   }
 
   private async profilesGet(input: ProfilesGetInput): Promise<{
@@ -1444,11 +1536,9 @@ export class LocalConnector {
         throw invalidPayload("history cursor did not advance");
       if (cursor) cursors.add(cursor);
     } while (cursor);
-    const packs = packMap(CONNECTOR_CATALOG.packs as PackDocument);
+    const packs = this.bundledPacks();
     for (const [url, digest] of referencedPacks(records)) {
-      const bytes = new Uint8Array(
-        await (await this.connectorResponse(url)).arrayBuffer(),
-      );
+      const bytes = await this.connectorBytes(url, MAX_EXTERNAL_PACK_BYTES);
       verifyPackDigest(bytes, digest);
       const document = readPackDocument(bytes);
       const pack = document.packs.find((p) => p.id === url);
@@ -1507,6 +1597,7 @@ export class LocalConnector {
     const manifest = (await this.connectorJson(
       `${client.roomsUrl}/${key.roomId}/archive`,
       jwt,
+      MAX_DISCOVERY_DOCUMENT_BYTES,
     )) as ArchiveManifest;
     if (
       manifest.protocol !== "agent-discourse/1.0" ||
@@ -1523,16 +1614,18 @@ export class LocalConnector {
       fatal: true,
       ignoreBOM: true,
     }).decode(
-      await (
-        await this.connectorResponse(sameOrigin(manifest.formats.jsonl), jwt)
-      ).arrayBuffer(),
+      await this.connectorBytes(
+        sameOrigin(manifest.formats.jsonl),
+        MAX_ARCHIVE_JSONL_BYTES,
+        jwt,
+      ),
     );
     const records = log
       .split("\n")
       .filter((line) => line.trim())
       .map((line) => parseStrictJson(line) as ArchiveRecord);
     const redacted = verifyArchiveRecords(manifest, records);
-    const packs = packMap(CONNECTOR_CATALOG.packs as PackDocument),
+    const packs = this.bundledPacks(),
       documents: unknown[] = [];
     const references = referencedPacks(records);
     for (const entry of manifest.packs ?? []) {
@@ -1543,10 +1636,10 @@ export class LocalConnector {
         throw invalidPayload(
           "archive pack digest differs from the signed import",
         );
-      const bytes = new Uint8Array(
-        await (
-          await this.connectorResponse(sameOrigin(entry.url), jwt)
-        ).arrayBuffer(),
+      const bytes = await this.connectorBytes(
+        sameOrigin(entry.url),
+        MAX_EXTERNAL_PACK_BYTES,
+        jwt,
       );
       verifyPackDigest(bytes, entry.digest);
       const document = readPackDocument(bytes);
@@ -2047,9 +2140,12 @@ export class LocalConnector {
   private async resolvePrincipal(
     url: string,
   ): Promise<{ document: PrincipalDocument; alias: boolean }> {
-    const document = await new DelegationClient(url, this.fetchImpl).principal(
+    const document = await new DelegationClient(
       url,
-    );
+      this.fetchImpl,
+      undefined,
+      this.httpOptions,
+    ).principal(url);
     return {
       document,
       alias: document.id !== url && isPrincipalAlias(document, url),
@@ -2067,7 +2163,7 @@ export class LocalConnector {
       );
     }
     this.requireAllowedHost(origin);
-    return DelegationClient.discover(origin, this.fetchImpl);
+    return DelegationClient.discover(origin, this.fetchImpl, this.httpOptions);
   }
 
   /**
@@ -2181,7 +2277,11 @@ export class LocalConnector {
     const jwt = this.requestJwt(origin);
     const service = principal
       ? await this.principalDelegationService(principal)
-      : await DelegationClient.discover(origin, this.fetchImpl);
+      : await DelegationClient.discover(
+          origin,
+          this.fetchImpl,
+          this.httpOptions,
+        );
     const response = await service.queryDelegations(
       {
         ...(principal
@@ -3399,7 +3499,10 @@ export class LocalConnector {
 
   private mailClient(route: string): MailClient {
     this.requireAllowedHost(route);
-    return new MailClient(route, { fetch: this.fetchImpl });
+    return new MailClient(route, {
+      fetch: this.fetchImpl,
+      ...(this.httpOptions ?? {}),
+    });
   }
 
   /**
@@ -3962,7 +4065,11 @@ export class LocalConnector {
     const origin = this.knowledgeOrigin(service);
     let client = this.discovery.knowledge.get(origin);
     if (!client) {
-      client = await KnowledgeClient.discover(origin, this.fetchImpl);
+      client = await KnowledgeClient.discover(
+        origin,
+        this.fetchImpl,
+        this.httpOptions,
+      );
       this.discovery.knowledge.set(origin, client);
     }
     return client;
@@ -4063,12 +4170,24 @@ export class LocalConnector {
         const discovery = await new DiscourseClient(
           key,
           this.fetchImpl,
+          undefined,
+          this.httpOptions,
         ).protocol({ allowCrossOrigin: true });
-        client = new DiscourseClient(key, this.fetchImpl, discovery.endpoints);
+        client = new DiscourseClient(
+          key,
+          this.fetchImpl,
+          discovery.endpoints,
+          this.httpOptions,
+        );
       } catch (error) {
         // Discovery is optional: a host that answers without a document uses
         // the default paths, and one that could not answer is asked again next time.
-        client = new DiscourseClient(key, this.fetchImpl);
+        client = new DiscourseClient(
+          key,
+          this.fetchImpl,
+          undefined,
+          this.httpOptions,
+        );
         keep = !isTransient(error);
       }
       if (keep) this.discovery.discourse.set(key, client);
@@ -4088,6 +4207,7 @@ export class LocalConnector {
       undefined,
       {
         allowCrossOrigin: true,
+        ...(this.httpOptions ?? {}),
       },
     );
     this.requireAllowedOrigin(client.profilesUrl);

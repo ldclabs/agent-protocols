@@ -7,6 +7,8 @@
 //! never need to understand application semantics.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
@@ -1159,12 +1161,17 @@ pub fn validate_type_def(def: &TypeDef) -> Result<()> {
         ));
     }
     validate_type_schema_profile(&def.schema)?;
-    compile_schema(&def.schema)?;
+    let _ = compile_schema(&def.schema)?;
     if matches!(&def.roles, Some(roles) if roles.is_empty()) {
         return Err(invalid_event("type definition roles must not be empty"));
     }
-    if matches!(def.rate_hint, Some(0)) || matches!(def.max_payload_hint, Some(0)) {
-        return Err(invalid_event("type definition hints must be positive"));
+    if matches!(def.rate_hint, Some(0))
+        || matches!(def.max_payload_hint, Some(0))
+        || def.max_payload_hint.is_some_and(|n| n > MAX_SAFE_NONCE)
+    {
+        return Err(invalid_event(
+            "type definition hints must be positive safe JSON integers",
+        ));
     }
     Ok(())
 }
@@ -1220,8 +1227,13 @@ pub fn validate_pack_import(import: &PackImport) -> Result<()> {
             if matches!(&over.roles, Some(roles) if roles.is_empty()) {
                 return Err(invalid_event("type override roles must not be empty"));
             }
-            if matches!(over.rate_hint, Some(0)) || matches!(over.max_payload_hint, Some(0)) {
-                return Err(invalid_event("type override hints must be positive"));
+            if matches!(over.rate_hint, Some(0))
+                || matches!(over.max_payload_hint, Some(0))
+                || over.max_payload_hint.is_some_and(|n| n > MAX_SAFE_NONCE)
+            {
+                return Err(invalid_event(
+                    "type override hints must be positive safe JSON integers",
+                ));
             }
         }
     }
@@ -1553,6 +1565,19 @@ pub fn can_join_directly(
     effective_open_roles(visibility, policy).contains(&role)
 }
 
+fn validate_room_tags(tags: Option<&[String]>) -> Result<()> {
+    let Some(tags) = tags else {
+        return Ok(());
+    };
+    if tags.iter().any(String::is_empty) {
+        return Err(invalid_event("room tags must be non-empty strings"));
+    }
+    if tags.iter().collect::<BTreeSet<_>>().len() != tags.len() {
+        return Err(invalid_event("room tags must be unique"));
+    }
+    Ok(())
+}
+
 pub fn validate_room_create_payload(payload: &RoomCreatePayload) -> Result<()> {
     if validate_origin(&payload.host).is_err() {
         return Err(invalid_event("room.create host must be an HTTPS origin"));
@@ -1563,6 +1588,7 @@ pub fn validate_room_create_payload(payload: &RoomCreatePayload) -> Result<()> {
     if payload.start_time >= payload.end_time {
         return Err(invalid_event("start_time must be before end_time"));
     }
+    validate_room_tags(payload.tags.as_deref())?;
     validate_room_policy(payload.policy.as_ref())?;
     validate_room_visibility_policy(payload.visibility, payload.policy.as_ref())?;
     for declaration in payload.types.iter().flatten() {
@@ -1644,6 +1670,7 @@ pub fn validate_room_update_payload(payload: &RoomUpdatePayload) -> Result<()> {
             return Err(invalid_event("start_time must be before end_time"));
         }
     }
+    validate_room_tags(payload.tags.as_deref())?;
     validate_room_policy(payload.policy.as_ref())
 }
 
@@ -1655,9 +1682,18 @@ pub fn validate_room_member_remove_payload(payload: &RoomMemberRemovePayload) ->
 }
 
 /// The effective set of type definitions active in a room.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct TypeRegistry {
     types: BTreeMap<String, TypeDef>,
+    validators: BTreeMap<String, Arc<jsonschema::Validator>>,
+}
+
+impl fmt::Debug for TypeRegistry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TypeRegistry")
+            .field("types", &self.types)
+            .finish()
+    }
 }
 
 impl TypeRegistry {
@@ -1719,6 +1755,8 @@ impl TypeRegistry {
                 ));
             }
         }
+        let validator = compile_schema(&def.schema)?;
+        self.validators.insert(def.name.clone(), validator);
         self.types.insert(def.name.clone(), def);
         Ok(())
     }
@@ -1832,7 +1870,10 @@ impl TypeRegistry {
         if def.status() == TypeStatus::Disabled {
             return Err(SdkError::TypeDisabled(event_type.to_owned()));
         }
-        let validator = compile_schema(&def.schema)?;
+        let validator = match self.validators.get(event_type) {
+            Some(cached) => Arc::clone(cached),
+            None => compile_schema(&def.schema)?,
+        };
         if let Err(error) = validator.validate(payload) {
             return Err(SdkError::PayloadSchemaViolation(format!(
                 "{event_type}: {error}"
@@ -1855,13 +1896,41 @@ pub fn validate_event_against_registry(
     registry.validate_payload(event_type, payload)
 }
 
-fn compile_schema(schema: &Value) -> Result<jsonschema::Validator> {
+const MAX_CACHED_SCHEMA_VALIDATORS: usize = 512;
+
+fn compile_schema(schema: &Value) -> Result<Arc<jsonschema::Validator>> {
+    static CACHE: OnceLock<Mutex<BTreeMap<String, Arc<jsonschema::Validator>>>> = OnceLock::new();
+    let cache_key = serde_jcs::to_string(schema).ok();
+    if let Some(ref key) = cache_key {
+        let guard = CACHE
+            .get_or_init(|| Mutex::new(BTreeMap::new()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = guard.get(key) {
+            return Ok(Arc::clone(existing));
+        }
+    }
     // Annotation keywords such as `format` are never asserted (Section 12.3.1).
-    jsonschema::options()
-        .with_draft(jsonschema::Draft::Draft202012)
-        .should_validate_formats(false)
-        .build(schema)
-        .map_err(|err| invalid_schema(format!("invalid type schema: {err}")))
+    let compiled = Arc::new(
+        jsonschema::options()
+            .with_draft(jsonschema::Draft::Draft202012)
+            .should_validate_formats(false)
+            .build(schema)
+            .map_err(|err| invalid_schema(format!("invalid type schema: {err}")))?,
+    );
+    if let Some(key) = cache_key {
+        let mut guard = CACHE
+            .get_or_init(|| Mutex::new(BTreeMap::new()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= MAX_CACHED_SCHEMA_VALIDATORS {
+            if let Some(first_key) = guard.keys().next().cloned() {
+                guard.remove(&first_key);
+            }
+        }
+        guard.insert(key, Arc::clone(&compiled));
+    }
+    Ok(compiled)
 }
 
 /// Verifies a content digest (the base64url SHA3-256 of the bytes) over raw

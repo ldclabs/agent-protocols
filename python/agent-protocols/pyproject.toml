@@ -27,4 +27,4 @@ build-backend = "setuptools.build_meta"
 where = ["src"]
 
 [tool.setuptools.package-data]
-agent_protocols = ["knowledge.schema.json", "mail.schema.json"]
+agent_protocols = ["py.typed", "knowledge.schema.json", "mail.schema.json"]

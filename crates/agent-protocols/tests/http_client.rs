@@ -1529,3 +1529,180 @@ mod connector_regressions {
         }
     }
 }
+
+#[test]
+fn ssrf_and_public_network_policy_classify_addresses_and_hosts() {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    use agent_protocols::http_client::{
+        is_public_ip_addr, public_network_policy, validate_public_https_url,
+    };
+    use agent_protocols::identity::{validate_list_response, ListResponse};
+
+    for v4 in [
+        Ipv4Addr::new(0, 0, 0, 0),
+        Ipv4Addr::new(127, 0, 0, 1),
+        Ipv4Addr::new(10, 0, 0, 1),
+        Ipv4Addr::new(100, 64, 0, 1),
+        Ipv4Addr::new(169, 254, 1, 1),
+        Ipv4Addr::new(172, 16, 0, 1),
+        Ipv4Addr::new(192, 0, 0, 1),
+        Ipv4Addr::new(192, 0, 2, 1),
+        Ipv4Addr::new(192, 168, 1, 1),
+        Ipv4Addr::new(198, 18, 0, 1),
+        Ipv4Addr::new(198, 51, 100, 1),
+        Ipv4Addr::new(203, 0, 113, 1),
+        Ipv4Addr::new(224, 0, 0, 1),
+        Ipv4Addr::new(240, 0, 0, 1),
+    ] {
+        assert!(!is_public_ip_addr(IpAddr::V4(v4)), "expected non-public: {v4}");
+        let mapped = v4.to_ipv6_mapped();
+        assert!(
+            !is_public_ip_addr(IpAddr::V6(mapped)),
+            "expected non-public mapped: {mapped}"
+        );
+    }
+
+    for v6 in [
+        Ipv6Addr::UNSPECIFIED,
+        Ipv6Addr::LOCALHOST,
+        Ipv6Addr::new(0x64, 0xff9b, 0, 0, 0, 0, 0x0a00, 1),
+        Ipv6Addr::new(0x64, 0xff9b, 1, 0, 0, 0, 0x0a00, 1),
+        Ipv6Addr::new(0x100, 0, 0, 0, 0, 0, 0, 1),
+        Ipv6Addr::new(0x2001, 0, 0, 0, 0, 0, 0, 1),
+        Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1),
+        Ipv6Addr::new(0x2002, 0x7f00, 1, 0, 0, 0, 0, 1),
+        Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 1),
+        Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1),
+        Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 1),
+    ] {
+        assert!(!is_public_ip_addr(IpAddr::V6(v6)), "expected non-public: {v6}");
+    }
+
+    assert!(is_public_ip_addr(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))));
+    assert!(is_public_ip_addr(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))));
+    assert!(is_public_ip_addr(IpAddr::V6(Ipv6Addr::new(
+        0x2606, 0x2800, 0x220, 1, 0x248, 0x1893, 0x25c8, 0x1946
+    ))));
+
+    for (scheme, authority) in [
+        ("http", "93.184.216.34".to_owned()),
+        ("https", "user:pass@93.184.216.34".to_owned()),
+        ("https", "localhost".to_owned()),
+        ("https", "sub.localhost".to_owned()),
+        ("https", "printer.local".to_owned()),
+        ("https", "intranet".to_owned()),
+        ("https", Ipv4Addr::LOCALHOST.to_string()),
+        ("https", Ipv4Addr::new(169, 254, 1, 1).to_string()),
+        ("https", format!("[{}]", Ipv6Addr::LOCALHOST)),
+    ] {
+        let candidate = format!("{scheme}://{authority}/v1/profiles");
+        assert!(validate_public_https_url(&candidate).is_err(), "{candidate}");
+        assert!(public_network_policy(&candidate).is_err(), "{candidate}");
+    }
+
+    let ok_url = format!("https://{}/v1/profiles", Ipv4Addr::new(93, 184, 216, 34));
+    assert!(validate_public_https_url(&ok_url).is_ok());
+    assert!(public_network_policy(&ok_url).is_ok());
+
+    validate_list_response(&ListResponse {
+        result: vec![1],
+        next_cursor: Some("c1".to_owned()),
+    })
+    .unwrap();
+    validate_list_response(&ListResponse::<i32> {
+        result: vec![],
+        next_cursor: None,
+    })
+    .unwrap();
+    assert!(validate_list_response(&ListResponse::<i32> {
+        result: vec![],
+        next_cursor: Some("c1".to_owned()),
+    })
+    .is_err());
+    assert!(validate_list_response(&ListResponse {
+        result: vec![1],
+        next_cursor: Some(String::new()),
+    })
+    .is_err());
+}
+
+#[test]
+fn outbound_clients_enforce_size_limits_pagination_bounds_and_network_policy() {
+    let server = MockServer::start();
+    let aid: AgentId = sample_agent_id().parse().unwrap();
+    let oversized = format!(
+        r#"{{"id":"{aid}","name":"{}","updated_at":1,"event_id":"e"}}"#,
+        "x".repeat(512)
+    );
+    server.enqueue(200, oversized);
+
+    block_on(async {
+        let bounded = ProfileClient::with_client(&server.base_url, no_proxy_client())
+            .with_max_response_bytes(64);
+        let err = bounded.get_profile(&aid).await.unwrap_err();
+        assert_eq!(err.code(), Some("payload_too_large"));
+
+        assert_eq!(
+            bounded.profile_events(&aid, Some(0)).await.unwrap_err().code(),
+            Some("invalid_request")
+        );
+        assert_eq!(
+            bounded
+                .profile_events_page(&aid, Some(1), Some(""))
+                .await
+                .unwrap_err()
+                .code(),
+            Some("invalid_request")
+        );
+        let too_many = vec![aid.clone(); 1001];
+        assert_eq!(
+            bounded.get_profiles(&too_many).await.unwrap_err().code(),
+            Some("invalid_request")
+        );
+
+        let denied = ProfileClient::with_client(&server.base_url, no_proxy_client())
+            .with_network_policy(|_| Err(SdkError::PermissionDenied));
+        assert!(matches!(
+            denied.get_profile(&aid).await.unwrap_err(),
+            SdkError::PermissionDenied
+        ));
+
+        let discourse = DiscourseClient::with_client(&server.base_url, no_proxy_client());
+        assert_eq!(
+            discourse
+                .public_rooms(&PublicRoomsOptions {
+                    limit: Some(0),
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err()
+                .code(),
+            Some("invalid_request")
+        );
+        assert_eq!(
+            discourse
+                .events_with_options(
+                    "room1",
+                    &RoomEventsOptions {
+                        cursor: Some(String::new()),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap_err()
+                .code(),
+            Some("invalid_request")
+        );
+
+        let delegation = DelegationClient::with_client(&server.base_url, no_proxy_client());
+        assert_eq!(
+            delegation
+                .delegation_events("del_1", Some(""))
+                .await
+                .unwrap_err()
+                .code(),
+            Some("invalid_request")
+        );
+    });
+    assert_eq!(server.requests().len(), 1);
+}

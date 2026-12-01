@@ -190,7 +190,16 @@ class MailInbox:
         _snapshot_version(state)
         _require(state['owner'] == keyring.owner, 'invalid_request', 'inbox owner mismatch')
         obj = cls(keyring)
-        obj._accepted = {key: (expires, digest) for key, expires, digest in state['accepted']}
+        raw_accepted = state.get('accepted')
+        if isinstance(raw_accepted, list):
+            obj._accepted = {key: (expires, digest) for key, expires, digest in raw_accepted}
+        elif isinstance(raw_accepted, dict):
+            obj._accepted = {
+                key: (pair[0], pair[1])
+                for key, pair in raw_accepted.items()
+            }
+        else:
+            _require(False, 'invalid_request', 'invalid inbox accepted snapshot')
         for sender in state['blocked_senders']:
             obj.set_sender_blocked(sender)
         return obj

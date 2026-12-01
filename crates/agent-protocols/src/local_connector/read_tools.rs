@@ -13,33 +13,47 @@ impl LocalConnector {
         jwt: Option<&str>,
     ) -> Result<reqwest::Response> {
         self.require_allowed_origin(url)?;
-        let mut request = self.http.get(url);
+        if let Some(policy) = &self.network_policy {
+            policy(url)?;
+        }
+        let mut request = self
+            .http
+            .get(url)
+            .timeout(crate::http_client::DEFAULT_HTTP_TIMEOUT);
         if let Some(jwt) = jwt {
             request = request.bearer_auth(jwt);
         }
         let response = request.send().await?;
+        if response.status().is_redirection() {
+            return Err(SdkError::PermissionDenied);
+        }
         if service_origin(response.url().as_str())? != service_origin(url)? {
             return Err(SdkError::PermissionDenied);
         }
+        if let Some(policy) = &self.network_policy {
+            policy(response.url().as_str())?;
+        }
         if !response.status().is_success() {
-            let status = response.status().as_u16();
-            let body = response.text().await?;
-            let error: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
-            return Err(SdkError::HttpStatus {
-                status,
-                code: error["error"]["code"].as_str().map(str::to_owned),
-                data: error["error"].get("data").cloned(),
-                max_seen_nonce: None,
-                body,
-            });
+            let bytes = crate::http_client::read_bounded_bytes(
+                response,
+                crate::http_client::DEFAULT_MAX_RESPONSE_BYTES,
+            )
+            .await?;
+            let _ = bytes;
+            unreachable!("read_bounded_bytes returns HttpStatus for non-2xx responses");
         }
         Ok(response)
     }
 
     pub(super) async fn verified_profile_client(&self, service: &str) -> Result<ProfileClient> {
         self.require_allowed_origin(service)?;
-        let client =
-            ProfileClient::discover_with_endpoint_policy(service, self.http.clone(), true).await;
+        let client = ProfileClient::discover_with_endpoint_policy(
+            service,
+            self.http.clone(),
+            true,
+            self.network_policy.clone(),
+        )
+        .await;
         self.require_allowed_origin(client.profiles_url())?;
         Ok(client)
     }
@@ -78,9 +92,11 @@ impl LocalConnector {
                     protocol.split('/').next().unwrap_or_default()
                 );
                 let result: Result<Value> = async {
-                    let doc: Value =
-                        crate::http_client::read_json(self.connector_get(&url, None).await?)
-                            .await?;
+                    let doc: Value = crate::http_client::read_bounded_json(
+                        self.connector_get(&url, None).await?,
+                        crate::http_client::MAX_DISCOVERY_DOCUMENT_BYTES,
+                    )
+                    .await?;
                     if doc["protocol"] != *protocol || doc["service"] != origin {
                         return Err(SdkError::InvalidPayload(
                             "discovery protocol/service mismatch".into(),
@@ -276,6 +292,7 @@ impl LocalConnector {
                 let result = async {
                     self.require_allowed_host(&route)?;
                     let record = MailClient::with_client(&route, self.http.clone())?
+                        .with_optional_network_policy(self.network_policy.clone())
                         .card(&id, &input.agent_id)
                         .await?;
                     self.state.mail.pins.observe_historical(

@@ -20,6 +20,7 @@ TARGETS = [
     ('packages/agent-protocols/package.json', r'(?m)^(  "version": ")[^"]*(",)$'),
     ('crates/agent-protocols/Cargo.toml', r'(?m)^(version = ")[^"]*(")$'),
     ('python/agent-protocols/pyproject.toml', r'(?m)^(version = ")[^"]*(")$'),
+    ('python/agent-protocols/src/agent_protocols/__init__.py', r'(?m)^(__version__ = ")[^"]*(")$'),
     ('docs/index.html', r'(current draft sources \(v)[^)]*(\))'),
     ('docs/index.html', r'(当前草案源码（v)[^）]*(）)'),
 ]

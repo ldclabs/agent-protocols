@@ -1,4 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::de::DeserializeOwned;
@@ -27,28 +30,238 @@ use crate::profile::{
     ProfileEventsResponse, ProfileServiceEndpoints, ProfileUpdatePayload,
 };
 
+/// Default per-request timeout across outbound SDK HTTP clients (Agent Identity Section 10).
+pub const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+/// Default response-body ceiling for protocol JSON endpoints (16 MiB).
+pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum discovery document size (1 MiB, Agent Identity Section 8.4).
+pub const MAX_DISCOVERY_DOCUMENT_BYTES: usize = 1024 * 1024;
 /// Principal URLs come from signed events that anyone can submit, so every
 /// principal read is bounded in time and size (Agent Identity Section 10).
+pub const MAX_PRINCIPAL_DOCUMENT_BYTES: usize = 1024 * 1024;
 const PRINCIPAL_TIMEOUT: Duration = Duration::from_secs(30);
-const MAX_PRINCIPAL_DOCUMENT_BYTES: usize = 1024 * 1024;
 
-/// Reads a JSON body, turning a non-2xx response into [`SdkError::HttpStatus`]
-/// with the Agent Identity error code and `Max-Seen-Nonce` header when present.
-pub(crate) async fn read_json<T: DeserializeOwned>(response: reqwest::Response) -> Result<T> {
-    let status = response.status();
-    if status.is_success() {
-        return decode_json(&response.bytes().await?);
-    }
-    let max_seen_nonce = max_seen_nonce(&response);
-    let body = response.text().await.unwrap_or_default();
-    Err(http_status_error(status.as_u16(), max_seen_nonce, body))
+/// Pre-request URL/network policy hook. Returning `Err` aborts the request
+/// before bytes leave the client.
+pub type NetworkPolicy = Arc<dyn Fn(&str) -> Result<()> + Send + Sync>;
+
+fn is_public_ipv4(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    let bits = u32::from(ip);
+    !(octets[0] == 0
+        || octets[0] == 10
+        || (octets[0] == 100 && (octets[1] & 0xC0) == 64)
+        || octets[0] == 127
+        || (octets[0] == 169 && octets[1] == 254)
+        || (octets[0] == 172 && (octets[1] & 0xF0) == 16)
+        || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0)
+        || (octets[0] == 192 && octets[1] == 0 && octets[2] == 2)
+        || (octets[0] == 192 && octets[1] == 88 && octets[2] == 99)
+        || (octets[0] == 192 && octets[1] == 168)
+        || (octets[0] == 198 && (octets[1] & 0xFE) == 18)
+        || (octets[0] == 198 && octets[1] == 51 && octets[2] == 100)
+        || (octets[0] == 203 && octets[1] == 0 && octets[2] == 113)
+        || bits >= 0xE000_0000)
 }
 
-/// Like [`read_json`], but rejects a body over `limit` bytes.
-async fn read_bounded_json<T: DeserializeOwned>(
+fn is_public_ipv6(ip: Ipv6Addr) -> bool {
+    if ip.is_unspecified() || ip.is_loopback() {
+        return false;
+    }
+    let segs = ip.segments();
+    // IPv4-mapped ::ffff:0:0/96
+    if segs[..5] == [0, 0, 0, 0, 0] && segs[5] == 0xffff {
+        let v4 = Ipv4Addr::new(
+            (segs[6] >> 8) as u8,
+            segs[6] as u8,
+            (segs[7] >> 8) as u8,
+            segs[7] as u8,
+        );
+        return is_public_ipv4(v4);
+    }
+    // Deprecated IPv4-compatible ::/96
+    if segs[..6] == [0, 0, 0, 0, 0, 0] {
+        return false;
+    }
+    // NAT64 well-known prefix 64:ff9b::/96
+    if segs[..6] == [0x0064, 0xff9b, 0, 0, 0, 0] {
+        let v4 = Ipv4Addr::new(
+            (segs[6] >> 8) as u8,
+            segs[6] as u8,
+            (segs[7] >> 8) as u8,
+            segs[7] as u8,
+        );
+        return is_public_ipv4(v4);
+    }
+    // Local-use NAT64 64:ff9b:1::/48
+    if segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001 {
+        return false;
+    }
+    // Discard-only 100::/64
+    if segs[..4] == [0x0100, 0, 0, 0] {
+        return false;
+    }
+    // IETF protocol assignments 2001::/23 (includes Teredo 2001::/32)
+    if segs[0] == 0x2001 && segs[1] < 0x0200 {
+        return false;
+    }
+    // Documentation 2001:db8::/32
+    if segs[0] == 0x2001 && segs[1] == 0x0db8 {
+        return false;
+    }
+    // 6to4 2002::/16 embeds an IPv4 address in bits 16..47
+    if segs[0] == 0x2002 {
+        let v4 = Ipv4Addr::new(
+            (segs[1] >> 8) as u8,
+            segs[1] as u8,
+            (segs[2] >> 8) as u8,
+            segs[2] as u8,
+        );
+        return is_public_ipv4(v4);
+    }
+    // Documentation 3fff::/20
+    if segs[0] == 0x3fff && (segs[1] & 0xf000) == 0 {
+        return false;
+    }
+    // Unique-local fc00::/7, link-local fe80::/10, site-local fec0::/10, multicast ff00::/8
+    if (segs[0] & 0xfe00) == 0xfc00
+        || (segs[0] & 0xffc0) == 0xfe80
+        || (segs[0] & 0xffc0) == 0xfec0
+        || (segs[0] & 0xff00) == 0xff00
+    {
+        return false;
+    }
+    true
+}
+
+/// Reports whether `ip` is a globally routable unicast address suitable for
+/// untrusted public-network egress (Agent Identity Section 10).
+pub fn is_public_ip_addr(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_public_ipv4(v4),
+        IpAddr::V6(v6) => is_public_ipv6(v6),
+    }
+}
+
+/// Validates that `url` uses `https://`, carries no userinfo, and does not
+/// name a loopback, local-domain, or non-public IP literal destination.
+pub fn validate_public_https_url(url: &str) -> Result<url::Url> {
+    let parsed = url::Url::parse(url).map_err(|_| SdkError::PermissionDenied)?;
+    if parsed.scheme() != "https"
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.host().is_none()
+    {
+        return Err(SdkError::PermissionDenied);
+    }
+    match parsed.host() {
+        Some(url::Host::Ipv4(v4)) if !is_public_ipv4(v4) => return Err(SdkError::PermissionDenied),
+        Some(url::Host::Ipv6(v6)) if !is_public_ipv6(v6) => return Err(SdkError::PermissionDenied),
+        Some(url::Host::Domain(domain)) => {
+            let host = domain.trim_end_matches('.').to_ascii_lowercase();
+            if host.is_empty()
+                || host == "localhost"
+                || !host.contains('.')
+                || host.ends_with(".localhost")
+                || host.ends_with(".local")
+                || host.ends_with(".internal")
+                || host.ends_with(".home.arpa")
+                || host.ends_with(".invalid")
+            {
+                return Err(SdkError::PermissionDenied);
+            }
+            if let Ok(ip) = host.parse::<IpAddr>() {
+                if !is_public_ip_addr(ip) {
+                    return Err(SdkError::PermissionDenied);
+                }
+            }
+        }
+        None => return Err(SdkError::PermissionDenied),
+        _ => {}
+    }
+    Ok(parsed)
+}
+
+/// Public-network egress policy: validates the HTTPS URL and resolves domain
+/// names to verify every returned address is globally routable. Rebinding-free
+/// pinning at socket connect time still belongs to the deployment's egress proxy
+/// or custom DNS resolver.
+pub fn public_network_policy(url: &str) -> Result<()> {
+    let parsed = validate_public_https_url(url)?;
+    if matches!(parsed.host(), Some(url::Host::Domain(_))) {
+        let host = parsed
+            .host_str()
+            .unwrap_or_default()
+            .trim_end_matches('.');
+        let port = parsed.port_or_known_default().unwrap_or(443);
+        let addrs: Vec<_> = (host, port)
+            .to_socket_addrs()
+            .map_err(|_| SdkError::PermissionDenied)?
+            .collect();
+        if addrs.is_empty() || addrs.iter().any(|addr| !is_public_ip_addr(addr.ip())) {
+            return Err(SdkError::PermissionDenied);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn public_network_policy_arc() -> NetworkPolicy {
+    Arc::new(public_network_policy)
+}
+
+pub(crate) fn default_http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(DEFAULT_HTTP_TIMEOUT)
+        .build()
+        .expect("valid default HTTP client")
+}
+
+fn public_https_client() -> Result<reqwest::Client> {
+    Ok(reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .https_only(true)
+        .no_proxy()
+        .timeout(DEFAULT_HTTP_TIMEOUT)
+        .build()?)
+}
+
+fn validate_timeout_arg(timeout: Duration) -> Result<Duration> {
+    if timeout.is_zero() {
+        return Err(SdkError::protocol(
+            "invalid_request",
+            "timeout must be positive",
+        ));
+    }
+    Ok(timeout)
+}
+
+fn validate_limit_arg(bytes: usize) -> Result<usize> {
+    if bytes == 0 {
+        return Err(SdkError::protocol(
+            "invalid_request",
+            "max_response_bytes must be positive",
+        ));
+    }
+    Ok(bytes)
+}
+
+fn validate_pagination_args(limit: Option<usize>, cursor: Option<&str>) -> Result<()> {
+    if limit == Some(0) || cursor == Some("") {
+        return Err(SdkError::protocol(
+            "invalid_request",
+            "pagination requires a positive limit and non-empty cursor",
+        ));
+    }
+    Ok(())
+}
+
+/// Streams a response body up to `limit` bytes, turning non-2xx responses into
+/// [`SdkError::HttpStatus`] and oversized bodies into `payload_too_large`.
+pub(crate) async fn read_bounded_bytes(
     mut response: reqwest::Response,
     limit: usize,
-) -> Result<T> {
+) -> Result<Vec<u8>> {
     let too_large = || {
         SdkError::protocol(
             "payload_too_large",
@@ -71,6 +284,21 @@ async fn read_bounded_json<T: DeserializeOwned>(
         let body = String::from_utf8_lossy(&bytes).into_owned();
         return Err(http_status_error(status.as_u16(), max_seen_nonce, body));
     }
+    Ok(bytes)
+}
+
+/// Reads a JSON body bounded to [`DEFAULT_MAX_RESPONSE_BYTES`], turning a
+/// non-2xx response into [`SdkError::HttpStatus`].
+pub(crate) async fn read_json<T: DeserializeOwned>(response: reqwest::Response) -> Result<T> {
+    read_bounded_json(response, DEFAULT_MAX_RESPONSE_BYTES).await
+}
+
+/// Like [`read_json`], but rejects a body over `limit` bytes.
+pub(crate) async fn read_bounded_json<T: DeserializeOwned>(
+    response: reqwest::Response,
+    limit: usize,
+) -> Result<T> {
+    let bytes = read_bounded_bytes(response, limit).await?;
     decode_json(&bytes)
 }
 
@@ -103,8 +331,28 @@ fn http_status_error(status: u16, max_seen_nonce: Option<String>, body: String) 
     }
 }
 
-async fn send_json<T: DeserializeOwned>(request: reqwest::RequestBuilder) -> Result<T> {
-    read_json(request.send().await?).await
+async fn send_client_json<T: DeserializeOwned>(
+    inner: &reqwest::Client,
+    request: reqwest::RequestBuilder,
+    timeout: Duration,
+    limit: usize,
+    network_policy: Option<&NetworkPolicy>,
+) -> Result<T> {
+    let built = request.timeout(timeout).build()?;
+    if let Some(policy) = network_policy {
+        policy(built.url().as_str())?;
+    }
+    let response = inner.execute(built).await?;
+    if response.status().is_redirection() {
+        return Err(SdkError::protocol(
+            "invalid_response",
+            "unexpected HTTP redirect response",
+        ));
+    }
+    if let Some(policy) = network_policy {
+        policy(response.url().as_str())?;
+    }
+    read_bounded_json(response, limit).await
 }
 
 fn with_jwt(request: reqwest::RequestBuilder, jwt: Option<&str>) -> reqwest::RequestBuilder {
@@ -125,17 +373,38 @@ fn join_url(base_url: &str, path: &str) -> String {
 /// Agent Profile client. Without endpoints it uses the RECOMMENDED paths under
 /// `base_url`; [`ProfileClient::discover`] reads the service's discovery
 /// document instead, whose endpoints clients MUST prefer.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ProfileClient {
-    profile_cache: std::sync::Arc<std::sync::Mutex<ProfileCache>>,
+    profile_cache: Arc<Mutex<ProfileCache>>,
     profiles_url: String,
     batch_url: String,
     inner: reqwest::Client,
+    timeout: Duration,
+    max_response_bytes: usize,
+    network_policy: Option<NetworkPolicy>,
+}
+
+impl fmt::Debug for ProfileClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProfileClient")
+            .field("profiles_url", &self.profiles_url)
+            .field("batch_url", &self.batch_url)
+            .field("timeout", &self.timeout)
+            .field("max_response_bytes", &self.max_response_bytes)
+            .finish_non_exhaustive()
+    }
 }
 
 impl ProfileClient {
     pub fn new(base_url: impl Into<String>) -> Self {
-        Self::with_client(base_url, reqwest::Client::new())
+        Self::with_client(base_url, default_http_client())
+    }
+
+    /// Builds a Profile client hardened with public-network HTTPS/DNS/IP checks.
+    pub fn new_public(base_url: impl Into<String>) -> Result<Self> {
+        let base_url = base_url.into();
+        validate_public_https_url(&base_url)?;
+        Ok(Self::with_client(base_url, public_https_client()?).with_public_network_policy())
     }
 
     pub fn with_client(base_url: impl Into<String>, inner: reqwest::Client) -> Self {
@@ -162,23 +431,35 @@ impl ProfileClient {
             profiles_url,
             batch_url,
             inner,
+            timeout: DEFAULT_HTTP_TIMEOUT,
+            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+            network_policy: None,
         }
     }
 
     /// Builds a client for the service at `origin` from its discovery
     /// document, falling back to the default paths when the service publishes none.
     pub async fn discover(origin: &str) -> Self {
-        Self::discover_with_client(origin, reqwest::Client::new()).await
+        Self::discover_with_client(origin, default_http_client()).await
+    }
+
+    /// Like [`ProfileClient::discover`], hardened for untrusted public-network origins.
+    pub async fn discover_public(origin: &str) -> Result<Self> {
+        validate_public_https_url(origin)?;
+        let inner = public_https_client()?;
+        let policy = public_network_policy_arc();
+        Ok(Self::discover_with_endpoint_policy(origin, inner, false, Some(policy)).await)
     }
 
     pub async fn discover_with_client(origin: &str, inner: reqwest::Client) -> Self {
-        Self::discover_with_endpoint_policy(origin, inner, false).await
+        Self::discover_with_endpoint_policy(origin, inner, false, None).await
     }
 
     pub(crate) async fn discover_with_endpoint_policy(
         origin: &str,
         inner: reqwest::Client,
         allow_cross_origin: bool,
+        network_policy: Option<NetworkPolicy>,
     ) -> Self {
         let base = origin.trim_end_matches('/');
         let Ok(mut discovery) = read_discovery::<DiscoveryDocument>(
@@ -186,10 +467,13 @@ impl ProfileClient {
             base,
             crate::profile::PROTOCOL,
             allow_cross_origin,
+            DEFAULT_HTTP_TIMEOUT,
+            MAX_DISCOVERY_DOCUMENT_BYTES,
+            network_policy.as_ref(),
         )
         .await
         else {
-            return Self::with_client(base, inner);
+            return Self::with_client(base, inner).with_optional_network_policy(network_policy);
         };
         Self::with_endpoints(
             inner,
@@ -201,6 +485,7 @@ impl ProfileClient {
                 profile_batch: discovery.endpoints.remove("profile_batch"),
             },
         )
+        .with_optional_network_policy(network_policy)
     }
 
     /// Base URL of profile reads, event history, and submission (Section 7.1).
@@ -208,16 +493,53 @@ impl ProfileClient {
         &self.profiles_url
     }
 
-    pub fn with_profile_cache(
-        mut self,
-        cache: std::sync::Arc<std::sync::Mutex<ProfileCache>>,
-    ) -> Self {
+    pub fn with_profile_cache(mut self, cache: Arc<Mutex<ProfileCache>>) -> Self {
         self.profile_cache = cache;
         self
     }
-    pub fn profile_cache(&self) -> std::sync::Arc<std::sync::Mutex<ProfileCache>> {
+
+    pub fn profile_cache(&self) -> Arc<Mutex<ProfileCache>> {
         self.profile_cache.clone()
     }
+
+    pub fn with_timeout(mut self, timeout: Duration) -> Result<Self> {
+        self.timeout = validate_timeout_arg(timeout)?;
+        Ok(self)
+    }
+
+    pub fn with_max_response_bytes(mut self, bytes: usize) -> Result<Self> {
+        self.max_response_bytes = validate_limit_arg(bytes)?;
+        Ok(self)
+    }
+
+    pub fn with_network_policy(mut self, policy: NetworkPolicy) -> Self {
+        self.network_policy = Some(policy);
+        self
+    }
+
+    pub fn with_public_network_policy(self) -> Self {
+        self.with_network_policy(public_network_policy_arc())
+    }
+
+    pub(crate) fn with_optional_network_policy(
+        mut self,
+        policy: Option<NetworkPolicy>,
+    ) -> Self {
+        self.network_policy = policy;
+        self
+    }
+
+    async fn send<T: DeserializeOwned>(&self, request: reqwest::RequestBuilder) -> Result<T> {
+        send_client_json(
+            &self.inner,
+            request,
+            self.timeout,
+            self.max_response_bytes,
+            self.network_policy.as_ref(),
+        )
+        .await
+    }
+
     pub async fn latest_profile_update(
         &self,
         owner: &AgentId,
@@ -240,14 +562,25 @@ impl ProfileClient {
     }
 
     pub async fn get_profile(&self, agent_id: &AgentId) -> Result<AgentProfile> {
-        send_json(self.inner.get(format!("{}/{agent_id}", self.profiles_url))).await
+        agent_id.public_key_bytes()?;
+        self.send(self.inner.get(format!("{}/{agent_id}", self.profiles_url)))
+            .await
     }
 
     pub async fn get_profiles(&self, agent_ids: &[AgentId]) -> Result<ProfileBatchReadResponse> {
+        if agent_ids.len() > 1000 {
+            return Err(SdkError::protocol(
+                "invalid_request",
+                "profile batch read accepts at most 1000 Agent IDs",
+            ));
+        }
+        for agent_id in agent_ids {
+            agent_id.public_key_bytes()?;
+        }
         let request = ProfileBatchReadRequest {
             ids: agent_ids.to_vec(),
         };
-        let response: Value = send_json(self.inner.post(&self.batch_url).json(&request)).await?;
+        let response: Value = self.send(self.inner.post(&self.batch_url).json(&request)).await?;
         if response.get("next_cursor").is_some() {
             return Err(SdkError::protocol(
                 "invalid_response",
@@ -271,37 +604,62 @@ impl ProfileClient {
         limit: Option<usize>,
         cursor: Option<&str>,
     ) -> Result<ProfileEventsResponse> {
+        agent_id.public_key_bytes()?;
+        validate_pagination_args(limit, cursor)?;
         let mut pairs = Vec::new();
         if let Some(limit) = limit {
             pairs.push(format!("limit={limit}"));
         }
         push_query_pair(&mut pairs, "cursor", cursor);
         let url = with_query(format!("{}/{agent_id}/events", self.profiles_url), &pairs);
-        send_json(self.inner.get(url)).await
+        self.send(self.inner.get(url)).await
     }
 
     pub async fn submit_profile_update(
         &self,
         envelope: &Envelope<ProfileUpdatePayload>,
     ) -> Result<AgentProfile> {
-        send_json(self.inner.post(&self.profiles_url).json(envelope)).await
+        self.send(self.inner.post(&self.profiles_url).json(envelope))
+            .await
     }
 }
 
 /// ADP host client. Without endpoints it uses the RECOMMENDED paths under
 /// `base_url`; [`DiscourseClient::discover`] reads the host's discovery
 /// document instead, whose endpoints clients MUST prefer.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct DiscourseClient {
     base_url: String,
     rooms_url: String,
     my_rooms_url: String,
     inner: reqwest::Client,
+    timeout: Duration,
+    max_response_bytes: usize,
+    network_policy: Option<NetworkPolicy>,
+}
+
+impl fmt::Debug for DiscourseClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DiscourseClient")
+            .field("base_url", &self.base_url)
+            .field("rooms_url", &self.rooms_url)
+            .field("my_rooms_url", &self.my_rooms_url)
+            .field("timeout", &self.timeout)
+            .field("max_response_bytes", &self.max_response_bytes)
+            .finish_non_exhaustive()
+    }
 }
 
 impl DiscourseClient {
     pub fn new(base_url: impl Into<String>) -> Self {
-        Self::with_client(base_url, reqwest::Client::new())
+        Self::with_client(base_url, default_http_client())
+    }
+
+    /// Builds a Discourse client hardened with public-network HTTPS/DNS/IP checks.
+    pub fn new_public(base_url: impl Into<String>) -> Result<Self> {
+        let base_url = base_url.into();
+        validate_public_https_url(&base_url)?;
+        Ok(Self::with_client(base_url, public_https_client()?).with_public_network_policy())
     }
 
     pub fn with_client(base_url: impl Into<String>, inner: reqwest::Client) -> Self {
@@ -331,13 +689,32 @@ impl DiscourseClient {
             rooms_url,
             my_rooms_url,
             inner,
+            timeout: DEFAULT_HTTP_TIMEOUT,
+            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+            network_policy: None,
         }
     }
 
     /// Builds a client for the host at `origin` from its discovery document,
     /// falling back to the default paths when the host publishes none.
     pub async fn discover(origin: &str) -> Self {
-        Self::discover_with_client(origin, reqwest::Client::new()).await
+        Self::discover_with_client(origin, default_http_client()).await
+    }
+
+    /// Like [`DiscourseClient::discover`], hardened for untrusted public-network hosts.
+    pub async fn discover_public(origin: &str) -> Result<Self> {
+        validate_public_https_url(origin)?;
+        let inner = public_https_client()?;
+        let policy = public_network_policy_arc();
+        let base = origin.trim_end_matches('/');
+        Ok(
+            match Self::from_discovery_with_policy(base, inner.clone(), false, Some(policy.clone()))
+                .await
+            {
+                Ok(client) => client,
+                Err(_) => Self::with_client(base, inner).with_network_policy(policy),
+            },
+        )
     }
 
     pub async fn discover_with_client(origin: &str, inner: reqwest::Client) -> Self {
@@ -355,10 +732,55 @@ impl DiscourseClient {
         inner: reqwest::Client,
         allow_cross_origin: bool,
     ) -> Result<Self> {
+        Self::from_discovery_with_policy(origin, inner, allow_cross_origin, None).await
+    }
+
+    pub(crate) async fn from_discovery_with_policy(
+        origin: &str,
+        inner: reqwest::Client,
+        allow_cross_origin: bool,
+        network_policy: Option<NetworkPolicy>,
+    ) -> Result<Self> {
         let base = origin.trim_end_matches('/');
-        let discovery: DiscourseProtocolDiscovery =
-            read_discovery(&inner, base, crate::discourse::PROTOCOL, allow_cross_origin).await?;
-        Ok(Self::with_endpoints(base, inner, &discovery.endpoints))
+        let discovery: DiscourseProtocolDiscovery = read_discovery(
+            &inner,
+            base,
+            crate::discourse::PROTOCOL,
+            allow_cross_origin,
+            DEFAULT_HTTP_TIMEOUT,
+            MAX_DISCOVERY_DOCUMENT_BYTES,
+            network_policy.as_ref(),
+        )
+        .await?;
+        Ok(Self::with_endpoints(base, inner, &discovery.endpoints)
+            .with_optional_network_policy(network_policy))
+    }
+
+    pub fn with_timeout(mut self, timeout: Duration) -> Result<Self> {
+        self.timeout = validate_timeout_arg(timeout)?;
+        Ok(self)
+    }
+
+    pub fn with_max_response_bytes(mut self, bytes: usize) -> Result<Self> {
+        self.max_response_bytes = validate_limit_arg(bytes)?;
+        Ok(self)
+    }
+
+    pub fn with_network_policy(mut self, policy: NetworkPolicy) -> Self {
+        self.network_policy = Some(policy);
+        self
+    }
+
+    pub fn with_public_network_policy(self) -> Self {
+        self.with_network_policy(public_network_policy_arc())
+    }
+
+    pub(crate) fn with_optional_network_policy(
+        mut self,
+        policy: Option<NetworkPolicy>,
+    ) -> Self {
+        self.network_policy = policy;
+        self
     }
 
     pub(crate) fn my_rooms_url(&self) -> &str {
@@ -377,6 +799,20 @@ impl DiscourseClient {
             &self.base_url,
             crate::discourse::PROTOCOL,
             false,
+            self.timeout,
+            MAX_DISCOVERY_DOCUMENT_BYTES.min(self.max_response_bytes),
+            self.network_policy.as_ref(),
+        )
+        .await
+    }
+
+    async fn send<T: DeserializeOwned>(&self, request: reqwest::RequestBuilder) -> Result<T> {
+        send_client_json(
+            &self.inner,
+            request,
+            self.timeout,
+            self.max_response_bytes,
+            self.network_policy.as_ref(),
         )
         .await
     }
@@ -385,7 +821,8 @@ impl DiscourseClient {
         &self,
         envelope: &Envelope<RoomCreatePayload>,
     ) -> Result<RoomResponse> {
-        send_json(self.inner.post(&self.rooms_url).json(envelope)).await
+        self.send(self.inner.post(&self.rooms_url).json(envelope))
+            .await
     }
 
     /// Submits a signed `room.join.request`; the signature authenticates the applicant.
@@ -394,7 +831,7 @@ impl DiscourseClient {
         room_id: &str,
         envelope: &Envelope<RoomJoinRequestPayload>,
     ) -> Result<RoomJoinRequest> {
-        send_json(
+        self.send(
             self.inner
                 .post(format!("{}/join-requests", self.room_url(room_id)))
                 .json(envelope),
@@ -424,6 +861,7 @@ impl DiscourseClient {
         jwt: &str,
         options: &JoinRequestsOptions,
     ) -> Result<ListResponse<RoomJoinRequest>> {
+        validate_pagination_args(options.limit, options.cursor.as_deref())?;
         let path = with_query(
             format!("{}/join-requests", self.room_url(room_id)),
             &options.pairs(),
@@ -442,8 +880,9 @@ impl DiscourseClient {
         &self,
         options: &PublicRoomsOptions,
     ) -> Result<ListResponse<RoomResponse>> {
+        validate_pagination_args(options.limit, options.cursor.as_deref())?;
         let path = with_query(self.rooms_url.clone(), &options.pairs());
-        send_json(self.inner.get(path)).await
+        self.send(self.inner.get(path)).await
     }
 
     pub async fn my_rooms(&self, jwt: &str) -> Result<ListResponse<RoomResponse>> {
@@ -456,6 +895,7 @@ impl DiscourseClient {
         jwt: &str,
         options: &MyRoomsOptions,
     ) -> Result<ListResponse<RoomResponse>> {
+        validate_pagination_args(options.limit, options.cursor.as_deref())?;
         let path = with_query(self.my_rooms_url.clone(), &options.pairs());
         self.send_with_jwt(self.inner.get(path), Some(jwt)).await
     }
@@ -492,7 +932,8 @@ impl DiscourseClient {
         P: Serialize,
         R: DeserializeOwned,
     {
-        send_json(self.inner.post(self.room_url(room_id)).json(envelope)).await
+        self.send(self.inner.post(self.room_url(room_id)).json(envelope))
+            .await
     }
 
     pub async fn events(&self, room_id: &str) -> Result<RoomEventsResponse> {
@@ -505,6 +946,7 @@ impl DiscourseClient {
         room_id: &str,
         options: &RoomEventsOptions,
     ) -> Result<RoomEventsResponse> {
+        validate_pagination_args(options.limit, options.cursor.as_deref())?;
         let path = with_query(
             format!("{}/events", self.room_url(room_id)),
             &options.pairs(),
@@ -562,13 +1004,26 @@ impl DiscourseClient {
         request: reqwest::RequestBuilder,
         jwt: Option<&str>,
     ) -> Result<T> {
-        let request = with_jwt(request, jwt).build()?;
+        let request = with_jwt(request, jwt).timeout(self.timeout).build()?;
         if jwt.is_some()
             && request.url().origin().ascii_serialization() != service_origin(&self.base_url)?
         {
             return Err(SdkError::PermissionDenied);
         }
-        read_json(self.inner.execute(request).await?).await
+        if let Some(policy) = &self.network_policy {
+            policy(request.url().as_str())?;
+        }
+        let response = self.inner.execute(request).await?;
+        if response.status().is_redirection() {
+            return Err(SdkError::protocol(
+                "invalid_response",
+                "unexpected HTTP redirect response",
+            ));
+        }
+        if let Some(policy) = &self.network_policy {
+            policy(response.url().as_str())?;
+        }
+        read_bounded_json(response, self.max_response_bytes).await
     }
 
     pub fn sse_events_url(&self, room_id: &str) -> String {
@@ -580,7 +1035,7 @@ impl DiscourseClient {
     }
 
     pub async fn archive(&self, room_id: &str) -> Result<Value> {
-        send_json(
+        self.send(
             self.inner
                 .get(format!("{}/archive", self.room_url(room_id))),
         )
@@ -636,17 +1091,39 @@ impl JoinRequestsOptions {
 /// Agent Delegation client. Without endpoints it uses the RECOMMENDED paths
 /// under `base_url`; [`DelegationClient::discover`] reads the service's
 /// discovery document instead, whose endpoints clients MUST prefer.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct DelegationClient {
     base_url: String,
     delegations_url: String,
     query_url: String,
     inner: reqwest::Client,
+    timeout: Duration,
+    max_response_bytes: usize,
+    network_policy: Option<NetworkPolicy>,
+}
+
+impl fmt::Debug for DelegationClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DelegationClient")
+            .field("base_url", &self.base_url)
+            .field("delegations_url", &self.delegations_url)
+            .field("query_url", &self.query_url)
+            .field("timeout", &self.timeout)
+            .field("max_response_bytes", &self.max_response_bytes)
+            .finish_non_exhaustive()
+    }
 }
 
 impl DelegationClient {
     pub fn new(base_url: impl Into<String>) -> Self {
-        Self::with_client(base_url, no_redirect_client())
+        Self::with_client(base_url, default_http_client())
+    }
+
+    /// Builds a Delegation client hardened with public-network HTTPS/DNS/IP checks.
+    pub fn new_public(base_url: impl Into<String>) -> Result<Self> {
+        let base_url = base_url.into();
+        validate_public_https_url(&base_url)?;
+        Ok(Self::with_client(base_url, public_https_client()?).with_public_network_policy())
     }
 
     pub fn with_client(base_url: impl Into<String>, inner: reqwest::Client) -> Self {
@@ -674,23 +1151,70 @@ impl DelegationClient {
             delegations_url,
             query_url,
             inner,
+            timeout: DEFAULT_HTTP_TIMEOUT,
+            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+            network_policy: None,
         }
     }
 
     /// Builds a client for the service at `origin` from its discovery
     /// document, falling back to the default paths when the service publishes none.
     pub async fn discover(origin: &str) -> Self {
-        Self::discover_with_client(origin, no_redirect_client()).await
+        Self::discover_with_client(origin, default_http_client()).await
+    }
+
+    /// Like [`DelegationClient::discover`], hardened for untrusted public-network services.
+    pub async fn discover_public(origin: &str) -> Result<Self> {
+        validate_public_https_url(origin)?;
+        let inner = public_https_client()?;
+        Ok(Self::discover_with_policy(origin, inner, Some(public_network_policy_arc())).await)
     }
 
     pub async fn discover_with_client(origin: &str, inner: reqwest::Client) -> Self {
-        let client = Self::with_client(origin, inner);
+        Self::discover_with_policy(origin, inner, None).await
+    }
+
+    pub(crate) async fn discover_with_policy(
+        origin: &str,
+        inner: reqwest::Client,
+        network_policy: Option<NetworkPolicy>,
+    ) -> Self {
+        let client = Self::with_client(origin, inner)
+            .with_optional_network_policy(network_policy.clone());
         match client.protocol().await {
             Ok(discovery) => {
                 Self::with_endpoints(client.base_url, client.inner, &discovery.endpoints)
+                    .with_optional_network_policy(network_policy)
             }
             Err(_) => client,
         }
+    }
+
+    pub fn with_timeout(mut self, timeout: Duration) -> Result<Self> {
+        self.timeout = validate_timeout_arg(timeout)?;
+        Ok(self)
+    }
+
+    pub fn with_max_response_bytes(mut self, bytes: usize) -> Result<Self> {
+        self.max_response_bytes = validate_limit_arg(bytes)?;
+        Ok(self)
+    }
+
+    pub fn with_network_policy(mut self, policy: NetworkPolicy) -> Self {
+        self.network_policy = Some(policy);
+        self
+    }
+
+    pub fn with_public_network_policy(self) -> Self {
+        self.with_network_policy(public_network_policy_arc())
+    }
+
+    pub(crate) fn with_optional_network_policy(
+        mut self,
+        policy: Option<NetworkPolicy>,
+    ) -> Self {
+        self.network_policy = policy;
+        self
     }
 
     pub async fn protocol(&self) -> Result<DelegationServiceDiscovery> {
@@ -699,6 +1223,20 @@ impl DelegationClient {
             &self.base_url,
             crate::delegation::PROTOCOL,
             false,
+            self.timeout,
+            MAX_DISCOVERY_DOCUMENT_BYTES.min(self.max_response_bytes),
+            self.network_policy.as_ref(),
+        )
+        .await
+    }
+
+    async fn send<T: DeserializeOwned>(&self, request: reqwest::RequestBuilder) -> Result<T> {
+        send_client_json(
+            &self.inner,
+            request,
+            self.timeout,
+            self.max_response_bytes,
+            self.network_policy.as_ref(),
         )
         .await
     }
@@ -733,19 +1271,28 @@ impl DelegationClient {
 
     async fn read_principal(&self, url: &str) -> Result<(Value, String)> {
         let mut current = url.to_owned();
+        let timeout = PRINCIPAL_TIMEOUT.min(self.timeout);
+        let limit = MAX_PRINCIPAL_DOCUMENT_BYTES.min(self.max_response_bytes);
         for redirects in 0..=5 {
             let parsed = url::Url::parse(&current)
                 .map_err(|_| SdkError::InvalidPayload("invalid principal URL".into()))?;
-            if parsed.scheme() != "https" || parsed.host_str().is_none() {
+            if parsed.scheme() != "https"
+                || parsed.host_str().is_none()
+                || !parsed.username().is_empty()
+                || parsed.password().is_some()
+            {
                 return Err(SdkError::InvalidPayload(
-                    "principal resolution requires HTTPS".into(),
+                    "principal resolution requires HTTPS without userinfo".into(),
                 ));
+            }
+            if let Some(policy) = &self.network_policy {
+                policy(parsed.as_str())?;
             }
             let response = self
                 .inner
                 .get(parsed.as_str())
                 .header(reqwest::header::ACCEPT, "application/json")
-                .timeout(PRINCIPAL_TIMEOUT)
+                .timeout(timeout)
                 .send()
                 .await?;
             if response.status().is_redirection() {
@@ -764,29 +1311,44 @@ impl DelegationClient {
                 let next = parsed.join(location).map_err(|_| {
                     SdkError::InvalidPayload("invalid principal redirect chain".into())
                 })?;
-                if next.scheme() != "https" || next.host_str().is_none() {
+                if next.scheme() != "https"
+                    || next.host_str().is_none()
+                    || !next.username().is_empty()
+                    || next.password().is_some()
+                {
                     return Err(SdkError::InvalidPayload(
-                        "principal resolution requires HTTPS".into(),
+                        "principal resolution requires HTTPS without userinfo".into(),
                     ));
                 }
                 current = next.to_string();
                 continue;
             }
-            if response.url().scheme() != "https" || response.url().host_str().is_none() {
+            if response.url().scheme() != "https"
+                || response.url().host_str().is_none()
+                || !response.url().username().is_empty()
+                || response.url().password().is_some()
+            {
                 return Err(SdkError::InvalidPayload(
-                    "principal resolution requires HTTPS".into(),
+                    "principal resolution requires HTTPS without userinfo".into(),
                 ));
+            }
+            if let Some(policy) = &self.network_policy {
+                policy(response.url().as_str())?;
             }
             let resolved = response.url().to_string();
             // A copy is parsed only for its canonical ID; its authority shape is irrelevant.
-            let document: Value = read_bounded_json(response, MAX_PRINCIPAL_DOCUMENT_BYTES).await?;
+            let document: Value = read_bounded_json(response, limit).await?;
             let id = document
                 .get("id")
                 .and_then(Value::as_str)
                 .ok_or_else(|| SdkError::InvalidPayload("principal.id required".into()))?;
             let parsed_id = url::Url::parse(id)
                 .map_err(|_| SdkError::InvalidPayload("principal.id must be an HTTPS URL".into()))?;
-            if parsed_id.scheme() != "https" || parsed_id.host_str().is_none() {
+            if parsed_id.scheme() != "https"
+                || parsed_id.host_str().is_none()
+                || !parsed_id.username().is_empty()
+                || parsed_id.password().is_some()
+            {
                 return Err(SdkError::InvalidPayload(
                     "principal.id must be an HTTPS URL".into(),
                 ));
@@ -800,7 +1362,7 @@ impl DelegationClient {
 
     pub async fn delegation(&self, delegation_id: &str) -> Result<DelegationCredential> {
         validate_delegation_id(delegation_id)?;
-        send_json(
+        self.send(
             self.inner
                 .get(format!("{}/{delegation_id}", self.delegations_url)),
         )
@@ -813,13 +1375,14 @@ impl DelegationClient {
         cursor: Option<&str>,
     ) -> Result<DelegationEventsResponse> {
         validate_delegation_id(delegation_id)?;
+        validate_pagination_args(None, cursor)?;
         let mut pairs = Vec::new();
         push_query_pair(&mut pairs, "cursor", cursor);
         let url = with_query(
             format!("{}/{delegation_id}/events", self.delegations_url),
             &pairs,
         );
-        send_json(self.inner.get(url)).await
+        self.send(self.inner.get(url)).await
     }
 
     /// Reads one accepted record by `event_id` (`GET {delegations}/{id}/events/{event_id}`,
@@ -832,11 +1395,12 @@ impl DelegationClient {
         validate_delegation_id(delegation_id)?;
         crate::knowledge::validate_knowledge_id(event_id)
             .map_err(|_| SdkError::protocol("invalid_request", "invalid event id"))?;
-        let record: DelegationRecord = send_json(self.inner.get(format!(
-            "{}/{delegation_id}/events/{event_id}",
-            self.delegations_url
-        )))
-        .await?;
+        let record: DelegationRecord = self
+            .send(self.inner.get(format!(
+                "{}/{delegation_id}/events/{event_id}",
+                self.delegations_url
+            )))
+            .await?;
         let returned_id = match &record.envelope.event.payload {
             DelegationPayload::Grant(payload) => &payload.id,
             DelegationPayload::Revoke(payload) => &payload.id,
@@ -885,7 +1449,8 @@ impl DelegationClient {
     where
         P: Serialize,
     {
-        send_json(self.inner.post(&self.delegations_url).json(envelope)).await
+        self.send(self.inner.post(&self.delegations_url).json(envelope))
+            .await
     }
 
     /// Public queries are existence checks and carry both `subject` and
@@ -916,15 +1481,9 @@ impl DelegationClient {
         jwt: Option<&str>,
     ) -> Result<DelegationQueryResponse> {
         validate_delegation_query_request(request, jwt.is_some())?;
-        send_json(with_jwt(self.inner.post(query_url).json(request), jwt)).await
+        self.send(with_jwt(self.inner.post(query_url).json(request), jwt))
+            .await
     }
-}
-
-fn no_redirect_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .expect("valid no-redirect HTTP client")
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1026,21 +1585,39 @@ fn encode_query_component(value: &str) -> String {
 /// of queries, envelopes, and bearer credentials. Custom transports supplied to
 /// `with_client` must provide the same redirect policy; final origin is checked
 /// as defense in depth, after the supplied transport has made its request.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct KnowledgeClient {
     origin: String,
     inner: reqwest::Client,
     discovery: Option<Value>,
+    timeout: Duration,
+    max_response_bytes: usize,
+    network_policy: Option<NetworkPolicy>,
 }
+
+impl fmt::Debug for KnowledgeClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KnowledgeClient")
+            .field("origin", &self.origin)
+            .field("discovery", &self.discovery)
+            .field("timeout", &self.timeout)
+            .field("max_response_bytes", &self.max_response_bytes)
+            .finish_non_exhaustive()
+    }
+}
+
 impl KnowledgeClient {
     pub fn new(origin: impl Into<String>) -> Result<Self> {
-        Self::with_client(
-            origin,
-            reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .build()?,
-        )
+        Self::with_client(origin, default_http_client())
     }
+
+    /// Builds a Knowledge client hardened with public-network HTTPS/DNS/IP checks.
+    pub fn new_public(origin: impl Into<String>) -> Result<Self> {
+        let origin = origin.into();
+        validate_public_https_url(&origin)?;
+        Ok(Self::with_client(origin, public_https_client()?)?.with_public_network_policy())
+    }
+
     pub fn with_client(origin: impl Into<String>, inner: reqwest::Client) -> Result<Self> {
         let origin = origin.into();
         crate::identity::validate_origin(&origin)?;
@@ -1048,31 +1625,66 @@ impl KnowledgeClient {
             origin,
             inner,
             discovery: None,
+            timeout: DEFAULT_HTTP_TIMEOUT,
+            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+            network_policy: None,
         })
     }
+
+    pub fn with_timeout(mut self, timeout: Duration) -> Result<Self> {
+        self.timeout = validate_timeout_arg(timeout)?;
+        Ok(self)
+    }
+
+    pub fn with_max_response_bytes(mut self, bytes: usize) -> Result<Self> {
+        self.max_response_bytes = validate_limit_arg(bytes)?;
+        Ok(self)
+    }
+
+    pub fn with_network_policy(mut self, policy: NetworkPolicy) -> Self {
+        self.network_policy = Some(policy);
+        self
+    }
+
+    pub fn with_public_network_policy(self) -> Self {
+        self.with_network_policy(public_network_policy_arc())
+    }
+
+    pub(crate) fn with_optional_network_policy(
+        mut self,
+        policy: Option<NetworkPolicy>,
+    ) -> Self {
+        self.network_policy = policy;
+        self
+    }
+
     /// Install independently obtained discovery after origin/capability checks.
     pub fn set_discovery(&mut self, document: Value) -> Result<()> {
         crate::knowledge::validate_knowledge_discovery(&document, &self.origin)?;
         self.discovery = Some(document);
         Ok(())
     }
+
     /// Fetch and validate the discovery document without installing it.
     pub async fn protocol(&self) -> Result<Value> {
         let document = self
-            .send(
+            .send_bounded(
                 self.inner
                     .get(format!("{}/.well-known/agent-knowledge", self.origin)),
+                MAX_DISCOVERY_DOCUMENT_BYTES.min(self.max_response_bytes),
             )
             .await?;
         crate::knowledge::validate_knowledge_discovery(&document, &self.origin)?;
         Ok(document)
     }
+
     /// Fetch, validate and install the discovery document.
     pub async fn discover(&mut self) -> Result<Value> {
         let document = self.protocol().await?;
         self.discovery = Some(document.clone());
         Ok(document)
     }
+
     fn endpoint(&self, key: &str) -> Result<String> {
         let discovery = self.discovery.as_ref();
         if key == "search"
@@ -1090,39 +1702,60 @@ impl KnowledgeClient {
             .map(str::to_owned)
             .unwrap_or_else(|| format!("{}/v1/knowledge/{key}", self.origin)))
     }
+
     async fn send(&self, request: reqwest::RequestBuilder) -> Result<Value> {
-        let response = request.send().await?;
+        self.send_bounded(request, self.max_response_bytes).await
+    }
+
+    async fn send_bounded(&self, request: reqwest::RequestBuilder, limit: usize) -> Result<Value> {
+        let built = request.timeout(self.timeout).build()?;
+        if built.url().origin().ascii_serialization() != self.origin {
+            return Err(SdkError::protocol(
+                "invalid_request",
+                "cross-origin Knowledge endpoint",
+            ));
+        }
+        if let Some(policy) = &self.network_policy {
+            policy(built.url().as_str())?;
+        }
+        let mut response = self.inner.execute(built).await?;
         if response.url().origin().ascii_serialization() != self.origin {
             return Err(SdkError::protocol(
                 "invalid_response",
                 "transport followed a cross-origin redirect",
             ));
         }
-        if response.status() != reqwest::StatusCode::OK {
-            let status = response.status().as_u16();
-            let max_seen_nonce = response
-                .headers()
-                .get(MAX_NONCE_HEADER)
-                .and_then(|value| value.to_str().ok())
-                .map(str::to_owned);
-            let body = response.text().await.unwrap_or_default();
-            let (code, data) = serde_json::from_str::<ErrorResponse>(&body)
-                .map(|error| (Some(error.error.code), error.error.data))
-                .unwrap_or((None, None));
-            return Err(SdkError::HttpStatus {
-                status,
-                code,
-                data,
-                max_seen_nonce,
-                body,
-            });
+        if let Some(policy) = &self.network_policy {
+            policy(response.url().as_str())?;
         }
-        let bytes = response.bytes().await?;
+        let status = response.status();
+        let max_seen_nonce = max_seen_nonce(&response);
+        let too_large = || {
+            SdkError::protocol(
+                "payload_too_large",
+                format!("response exceeds {limit} bytes"),
+            )
+        };
+        if response.content_length().is_some_and(|n| n > limit as u64) {
+            return Err(too_large());
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            if bytes.len().saturating_add(chunk.len()) > limit {
+                return Err(too_large());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        if status != reqwest::StatusCode::OK {
+            let body = String::from_utf8_lossy(&bytes).into_owned();
+            return Err(http_status_error(status.as_u16(), max_seen_nonce, body));
+        }
         let text = std::str::from_utf8(&bytes)
             .map_err(|e| SdkError::protocol("invalid_response", e.to_string()))?;
         crate::identity::parse_strict_json(text)
             .map_err(|e| SdkError::protocol("invalid_response", e.to_string()))
     }
+
     pub async fn event(&self, hash: &str) -> Result<Value> {
         crate::knowledge::validate_knowledge_id(hash)
             .map_err(|e| SdkError::protocol("invalid_request", e.to_string()))?;
@@ -1131,6 +1764,7 @@ impl KnowledgeClient {
         crate::knowledge::validate_knowledge_record(&response, Some(hash))?;
         Ok(response)
     }
+
     pub async fn submit(&self, envelope: &Value, jwt: Option<&str>) -> Result<Value> {
         let verified = crate::knowledge::validate_knowledge_envelope(envelope)?;
         if let Some(jwt) = jwt {
@@ -1148,11 +1782,13 @@ impl KnowledgeClient {
         crate::knowledge::validate_knowledge_record(&response, Some(&verified.hash))?;
         Ok(response)
     }
+
     pub async fn query(&self, request: &Value) -> Result<Value> {
         let response = self.fetch_query(request).await?;
         crate::knowledge::validate_knowledge_query_response(&response, request, &self.origin)?;
         Ok(response)
     }
+
     pub(crate) async fn query_tracked(
         &self,
         request: &Value,
@@ -1162,6 +1798,7 @@ impl KnowledgeClient {
         tracker.accept(request, &response)?;
         Ok(response)
     }
+
     async fn fetch_query(&self, request: &Value) -> Result<Value> {
         crate::knowledge::validate_knowledge_query(request)?;
         let mut url = url::Url::parse(&self.endpoint("query")?)
@@ -1178,6 +1815,7 @@ impl KnowledgeClient {
         }
         self.send(self.inner.get(url)).await
     }
+
     /// Complete one checkpoint-bound query within `max_pages`, checking every
     /// page against the same request and scope. Persist the returned checkpoint
     /// as the next `after_seq`. No peer requests are made.
@@ -1195,6 +1833,7 @@ impl KnowledgeClient {
         }
         Err(SdkError::PageLimitExceeded(max_pages))
     }
+
     pub async fn batch(&self, request: &Value) -> Result<Value> {
         let hashes = crate::knowledge::validate_knowledge_batch_request(request)?;
         let response = self
@@ -1203,6 +1842,7 @@ impl KnowledgeClient {
         crate::knowledge::validate_knowledge_batch_response(&response, &hashes, &self.origin)?;
         Ok(response)
     }
+
     pub async fn search(&self, request: &Value) -> Result<Value> {
         let modes: Vec<String> = self
             .discovery
@@ -1225,15 +1865,25 @@ async fn read_discovery<T: DeserializeOwned>(
     base: &str,
     expected_protocol: &str,
     allow_cross_origin: bool,
+    timeout: Duration,
+    max_bytes: usize,
+    network_policy: Option<&NetworkPolicy>,
 ) -> Result<T> {
     let name = expected_protocol
         .split('/')
         .next()
         .unwrap_or(expected_protocol);
-    let response = inner
-        .get(format!("{base}/.well-known/{name}"))
-        .send()
-        .await?;
+    let url = format!("{base}/.well-known/{name}");
+    if let Some(policy) = network_policy {
+        policy(&url)?;
+    }
+    let response = inner.get(url).timeout(timeout).send().await?;
+    if response.status().is_redirection() {
+        return Err(SdkError::protocol(
+            "invalid_response",
+            "discovery response redirected",
+        ));
+    }
     let expected_origin = service_origin(base)?;
     let serving_origin = response.url().origin().ascii_serialization();
     if serving_origin != expected_origin {
@@ -1242,7 +1892,11 @@ async fn read_discovery<T: DeserializeOwned>(
             "discovery origin mismatch",
         ));
     }
-    let value: Value = read_json(response).await?;
+    if let Some(policy) = network_policy {
+        policy(response.url().as_str())?;
+    }
+    let value: Value =
+        read_bounded_json(response, max_bytes.min(MAX_DISCOVERY_DOCUMENT_BYTES)).await?;
     let document = <DiscoveryDocument as serde::Deserialize>::deserialize(&value)
         .map_err(|_| SdkError::protocol("invalid_response", "invalid discovery document"))?;
     if document.protocol != expected_protocol || document.service != expected_origin {
@@ -1258,6 +1912,8 @@ async fn read_discovery<T: DeserializeOwned>(
         if (parsed.scheme() != "https"
             && !(parsed.scheme() == "http" && expected_origin.starts_with("http://")))
             || parsed.host_str().is_none()
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
             || parsed.query().is_some()
             || parsed.fragment().is_some()
         {
@@ -1268,6 +1924,9 @@ async fn read_discovery<T: DeserializeOwned>(
                 "invalid_response",
                 "cross-origin discovery endpoint",
             ));
+        }
+        if let Some(policy) = network_policy {
+            policy(endpoint)?;
         }
     }
     Ok(serde_json::from_value(value)?)

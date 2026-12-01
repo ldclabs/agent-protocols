@@ -16,7 +16,9 @@ pub struct MailClient {
     origin: String,
     base: String,
     inner: reqwest::Client,
+    timeout: Duration,
     max_response_bytes: usize,
+    network_policy: Option<crate::http_client::NetworkPolicy>,
     cards: Arc<Mutex<MailCardCache>>,
 }
 impl fmt::Debug for MailClient {
@@ -24,6 +26,7 @@ impl fmt::Debug for MailClient {
         f.debug_struct("MailClient")
             .field("origin", &self.origin)
             .field("base", &self.base)
+            .field("timeout", &self.timeout)
             .field("max_response_bytes", &self.max_response_bytes)
             .finish_non_exhaustive()
     }
@@ -31,6 +34,13 @@ impl fmt::Debug for MailClient {
 impl MailClient {
     pub fn new(origin: impl Into<String>) -> Result<Self> {
         Self::build(origin.into(), reqwest::Client::builder())
+    }
+    /// Builds a Mail client hardened with public-network DNS/IP egress checks.
+    pub fn new_public(origin: impl Into<String>) -> Result<Self> {
+        let origin = origin.into();
+        crate::http_client::validate_public_https_url(&origin)?;
+        Ok(Self::build(origin, reqwest::Client::builder().no_proxy())?
+            .with_public_network_policy())
     }
     /// An isolated TLS trust store, useful for private relays and HTTPS tests.
     /// This deliberately accepts certificates rather than a preconfigured HTTP
@@ -56,7 +66,9 @@ impl MailClient {
             base: format!("{origin}/v1/mailboxes"),
             origin,
             inner,
+            timeout: crate::http_client::DEFAULT_HTTP_TIMEOUT,
             max_response_bytes: 128 * MAX_PACKET_BYTES,
+            network_policy: None,
             cards: Arc::new(Mutex::new(MailCardCache::new())),
         })
     }
@@ -65,13 +77,15 @@ impl MailClient {
         let inner = builder
             .redirect(reqwest::redirect::Policy::none())
             .https_only(true)
-            .timeout(Duration::from_secs(30))
+            .timeout(crate::http_client::DEFAULT_HTTP_TIMEOUT)
             .build()?;
         Ok(Self {
             base: format!("{origin}/v1/mailboxes"),
             origin,
             inner,
+            timeout: crate::http_client::DEFAULT_HTTP_TIMEOUT,
             max_response_bytes: 128 * MAX_PACKET_BYTES,
+            network_policy: None,
             cards: Arc::new(Mutex::new(MailCardCache::new())),
         })
     }
@@ -95,12 +109,34 @@ impl MailClient {
             .map_err(|_| fail("invalid_request", "card cache lock poisoned"))?
             .snapshot()
     }
+    pub fn with_timeout(mut self, timeout: Duration) -> Result<Self> {
+        if timeout.is_zero() {
+            return Err(fail("invalid_request", "timeout must be positive"));
+        }
+        self.timeout = timeout;
+        Ok(self)
+    }
     pub fn with_response_limit(mut self, bytes: usize) -> Result<Self> {
         if bytes < 4096 {
             return Err(fail("invalid_request", "response limit too small"));
         }
         self.max_response_bytes = bytes;
         Ok(self)
+    }
+    pub fn with_network_policy(mut self, policy: crate::http_client::NetworkPolicy) -> Self {
+        self.network_policy = Some(policy);
+        self
+    }
+    #[cfg(feature = "local-connector")]
+    pub(crate) fn with_optional_network_policy(
+        mut self,
+        policy: Option<crate::http_client::NetworkPolicy>,
+    ) -> Self {
+        self.network_policy = policy;
+        self
+    }
+    pub fn with_public_network_policy(self) -> Self {
+        self.with_network_policy(Arc::new(crate::http_client::public_network_policy))
     }
     /// Informational discovery document; it never changes delivery paths.
     pub async fn protocol(&self) -> Result<Value> {
@@ -115,7 +151,11 @@ impl MailClient {
         Ok(value)
     }
     async fn send(&self, request: reqwest::RequestBuilder, expected: u16) -> Result<Value> {
-        let mut response = request.send().await?;
+        let built = request.timeout(self.timeout).build()?;
+        if let Some(policy) = &self.network_policy {
+            policy(built.url().as_str())?;
+        }
+        let mut response = self.inner.execute(built).await?;
         if response.url().origin().ascii_serialization() != self.origin {
             return Err(fail("invalid_response", "unexpected response origin"));
         }
@@ -320,8 +360,8 @@ impl MailClient {
     ) -> Result<ListResponse<PacketRecord>> {
         fixed_bytes(mailbox, 16)?;
         verify_owner_jwt(jwt, owner, &self.origin, now)?;
-        if !(1..=1000).contains(&limit) {
-            return Err(fail("invalid_request", "invalid list limit"));
+        if !(1..=1000).contains(&limit) || cursor == Some("") {
+            return Err(fail("invalid_request", "invalid list pagination"));
         }
         let mut url = url::Url::parse(&format!("{}/{mailbox}/packets", self.base))
             .map_err(|_| fail("invalid_request", "invalid list URL"))?;
