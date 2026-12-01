@@ -646,7 +646,7 @@ pub struct DelegationClient {
 
 impl DelegationClient {
     pub fn new(base_url: impl Into<String>) -> Self {
-        Self::with_client(base_url, https_redirect_client())
+        Self::with_client(base_url, no_redirect_client())
     }
 
     pub fn with_client(base_url: impl Into<String>, inner: reqwest::Client) -> Self {
@@ -680,7 +680,7 @@ impl DelegationClient {
     /// Builds a client for the service at `origin` from its discovery
     /// document, falling back to the default paths when the service publishes none.
     pub async fn discover(origin: &str) -> Self {
-        Self::discover_with_client(origin, https_redirect_client()).await
+        Self::discover_with_client(origin, no_redirect_client()).await
     }
 
     pub async fn discover_with_client(origin: &str, inner: reqwest::Client) -> Self {
@@ -717,7 +717,13 @@ impl DelegationClient {
         let (value, resolved) = if id == resolved {
             (first, resolved)
         } else {
-            self.read_principal(id).await?
+            let (canonical, canonical_resolved) = self.read_principal(id).await?;
+            if canonical.get("id").and_then(Value::as_str) != Some(id) {
+                return Err(SdkError::InvalidPayload(format!(
+                    "principal copy id {id} resolved to a different principal document"
+                )));
+            }
+            (canonical, canonical_resolved)
         };
         let document: PrincipalDocument = serde_json::from_value(value)?;
         validate_principal_resolution(&document, &resolved)?;
@@ -726,30 +732,69 @@ impl DelegationClient {
     }
 
     async fn read_principal(&self, url: &str) -> Result<(Value, String)> {
-        let parsed = url::Url::parse(url)
-            .map_err(|_| SdkError::InvalidPayload("invalid principal URL".into()))?;
-        if parsed.scheme() != "https" {
-            return Err(SdkError::InvalidPayload(
-                "principal resolution requires HTTPS".into(),
-            ));
+        let mut current = url.to_owned();
+        for redirects in 0..=5 {
+            let parsed = url::Url::parse(&current)
+                .map_err(|_| SdkError::InvalidPayload("invalid principal URL".into()))?;
+            if parsed.scheme() != "https" || parsed.host_str().is_none() {
+                return Err(SdkError::InvalidPayload(
+                    "principal resolution requires HTTPS".into(),
+                ));
+            }
+            let response = self
+                .inner
+                .get(parsed.as_str())
+                .header(reqwest::header::ACCEPT, "application/json")
+                .timeout(PRINCIPAL_TIMEOUT)
+                .send()
+                .await?;
+            if response.status().is_redirection() {
+                let location = response
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|value| value.to_str().ok())
+                    .ok_or_else(|| {
+                        SdkError::InvalidPayload("invalid principal redirect chain".into())
+                    })?;
+                if redirects >= 5 {
+                    return Err(SdkError::InvalidPayload(
+                        "principal redirect must use HTTPS with at most five hops".into(),
+                    ));
+                }
+                let next = parsed.join(location).map_err(|_| {
+                    SdkError::InvalidPayload("invalid principal redirect chain".into())
+                })?;
+                if next.scheme() != "https" || next.host_str().is_none() {
+                    return Err(SdkError::InvalidPayload(
+                        "principal resolution requires HTTPS".into(),
+                    ));
+                }
+                current = next.to_string();
+                continue;
+            }
+            if response.url().scheme() != "https" || response.url().host_str().is_none() {
+                return Err(SdkError::InvalidPayload(
+                    "principal resolution requires HTTPS".into(),
+                ));
+            }
+            let resolved = response.url().to_string();
+            // A copy is parsed only for its canonical ID; its authority shape is irrelevant.
+            let document: Value = read_bounded_json(response, MAX_PRINCIPAL_DOCUMENT_BYTES).await?;
+            let id = document
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| SdkError::InvalidPayload("principal.id required".into()))?;
+            let parsed_id = url::Url::parse(id)
+                .map_err(|_| SdkError::InvalidPayload("principal.id must be an HTTPS URL".into()))?;
+            if parsed_id.scheme() != "https" || parsed_id.host_str().is_none() {
+                return Err(SdkError::InvalidPayload(
+                    "principal.id must be an HTTPS URL".into(),
+                ));
+            }
+            return Ok((document, resolved));
         }
-        let response = self
-            .inner
-            .get(url)
-            .header(reqwest::header::ACCEPT, "application/json")
-            .timeout(PRINCIPAL_TIMEOUT)
-            .send()
-            .await?;
-        if response.url().scheme() != "https" {
-            return Err(SdkError::InvalidPayload(
-                "principal resolution requires HTTPS".into(),
-            ));
-        }
-        let resolved = response.url().to_string();
-        // A copy is parsed only for its canonical ID; its authority shape is irrelevant.
-        Ok((
-            read_bounded_json(response, MAX_PRINCIPAL_DOCUMENT_BYTES).await?,
-            resolved,
+        Err(SdkError::InvalidPayload(
+            "principal redirect must use HTTPS with at most five hops".into(),
         ))
     }
 
@@ -875,17 +920,11 @@ impl DelegationClient {
     }
 }
 
-fn https_redirect_client() -> reqwest::Client {
+fn no_redirect_client() -> reqwest::Client {
     reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::custom(|attempt| {
-            if attempt.url().scheme() != "https" || attempt.previous().len() > 5 {
-                attempt.error("principal redirect must use HTTPS with at most five hops")
-            } else {
-                attempt.follow()
-            }
-        }))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
-        .expect("valid HTTPS redirect policy")
+        .expect("valid no-redirect HTTP client")
 }
 
 #[derive(Clone, Debug, Default)]

@@ -478,3 +478,35 @@ fn credential_verification_binds_grant_fields_and_preserves_service_metadata() {
     let suspended = verify_delegation_credential(&control, &records, &doc, ID, ORIGIN, 400);
     assert!(suspended.verified && !suspended.usable);
 }
+
+#[test]
+fn closed_delegation_shapes_and_principal_links() {
+    let mut doc_json = serde_json::to_value(document()).unwrap();
+    doc_json["links"] = json!([{"name": "Website", "url": "https://example.com", "rel": "me"}]);
+    doc_json["custom_extension"] = json!({"ok": true});
+    let parsed: PrincipalDocument = serde_json::from_value(doc_json.clone()).unwrap();
+    validate_principal_document(&parsed).unwrap();
+
+    let mut bad_link = doc_json.clone();
+    bad_link["links"] = json!([{"name": "Website", "url": "javascript:alert(1)", "rel": "me"}]);
+    let bad_link_doc: PrincipalDocument = serde_json::from_value(bad_link).unwrap();
+    assert!(validate_principal_document(&bad_link_doc).is_err());
+
+    assert!(serde_json::from_value::<PrincipalLink>(
+        json!({"name": "Website", "url": "https://example.com", "rel": "me", "extra": 1})
+    )
+    .is_err());
+    assert!(serde_json::from_value::<Controller>(
+        json!({"id": signer().agent_id(), "source": "local", "valid_from": 0, "extra": 1})
+    )
+    .is_err());
+    assert!(serde_json::from_value::<DelegationRevokePayload>(
+        json!({"id": "del", "principal_id": ID, "extra": 1})
+    )
+    .is_err());
+    assert!(serde_json::from_value::<DelegationQueryRequest>(
+        json!({"subject": signer().agent_id(), "principal_id": ID, "extra": 1})
+    )
+    .is_err());
+}
+

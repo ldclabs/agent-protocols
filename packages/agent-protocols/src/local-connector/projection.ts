@@ -7,17 +7,22 @@
 
 import {
   ArchiveRecord,
+  Pack,
   RoleUpdatePayload,
+  RoomCreatePayload,
   RoomJoinPayload,
   RoomJoinReviewPayload,
   RoomMemberRemovePayload,
   RoomUpdatePayload,
   TypeDeclaration,
+  TypeRegistry,
   eventAdvancesRoomHead,
   eventRequiresRoomHead,
   eventType,
+  isPackImport,
   isRedactedRecord,
-  isTypeDef,
+  validateRoomCreatePayload,
+  validateTypeDeclaration,
 } from "../discourse.js";
 import { AgentId } from "../identity.js";
 
@@ -216,6 +221,7 @@ export function applyRecordProjection(
   item: TimelineItem,
   activeAgent: AgentId,
   inbox: InboxItem[],
+  packs: Record<string, Pack> = {},
 ): void {
   if (isRedactedRecord(record)) return;
   const event = record.envelope.event;
@@ -224,6 +230,29 @@ export function applyRecordProjection(
       inboxFromItem("room.event.custom", "normal", item, "watched_type", false),
     );
   switch (event.type) {
+    case eventType.ROOM_CREATE: {
+      const payload = event.payload as RoomCreatePayload;
+      validateRoomCreatePayload(payload);
+      const declarations = payload.types ?? [];
+      if (declarations.length > 0) {
+        const isAvailable = (decl: TypeDeclaration) =>
+          !isPackImport(decl) ||
+          decl.pack === undefined ||
+          Object.hasOwn(packs, decl.pack);
+        if (declarations.every(isAvailable)) {
+          room.room.types = TypeRegistry.fromDeclarations(
+            declarations,
+            packs,
+          ).definitions();
+        } else if (!room.room.types?.length) {
+          room.room.types = TypeRegistry.fromDeclarations(
+            declarations.filter(isAvailable),
+            packs,
+          ).definitions();
+        }
+      }
+      break;
+    }
     case eventType.ROOM_JOIN: {
       const payload = event.payload as RoomJoinPayload;
       room.members.set(event.actor, {
@@ -342,12 +371,18 @@ export function applyRecordProjection(
     }
     case eventType.TYPE_DEFINE: {
       const declaration = event.payload as TypeDeclaration;
-      if (isTypeDef(declaration)) {
-        if (!room.room.types) room.room.types = [];
-        room.room.types = room.room.types.filter(
-          (existing) => existing.type !== declaration.type,
+      validateTypeDeclaration(declaration);
+      const available =
+        !isPackImport(declaration) ||
+        declaration.pack === undefined ||
+        Object.hasOwn(packs, declaration.pack);
+      if (available) {
+        const registry = TypeRegistry.fromDeclarations(
+          room.room.types ?? [],
+          packs,
         );
-        room.room.types.push(declaration);
+        registry.apply(declaration, packs);
+        room.room.types = registry.definitions();
       }
       inbox.push(
         inboxFromItem(

@@ -446,16 +446,25 @@ def validate_type_def(definition: dict[str, Any]) -> None:
             raise AgentProtocolError("invalid_event", "type definition hints must be positive integers")
 
 
+_PACK_IMPORT_FIELDS = frozenset({"use", "pack", "digest", "types", "overrides"})
+_TYPE_OVERRIDE_FIELDS = frozenset({"roles", "instructions", "status", "rate_hint", "max_payload_hint"})
+
+
 def validate_pack_import(declaration: dict[str, Any]) -> None:
+    if not isinstance(declaration, dict):
+        raise AgentProtocolError("invalid_event", "pack import must be an object")
+    for key in declaration:
+        if key not in _PACK_IMPORT_FIELDS:
+            raise AgentProtocolError("invalid_event", f"unknown pack import field: {key}")
     has_use = "use" in declaration
     has_external = "pack" in declaration and "digest" in declaration
     if has_use:
         if "pack" in declaration or "digest" in declaration:
             raise AgentProtocolError("invalid_event", "pack import requires either use, or pack with digest")
-        if not _REGISTERED_PACK_ID.match(str(declaration["use"])):
+        if not isinstance(declaration["use"], str) or not _REGISTERED_PACK_ID.match(declaration["use"]):
             raise AgentProtocolError("invalid_event", f"invalid registered pack id: {declaration['use']}")
     elif has_external:
-        if not str(declaration["pack"]).startswith("https://"):
+        if not isinstance(declaration["pack"], str) or not declaration["pack"].startswith("https://"):
             raise AgentProtocolError("invalid_event", "external pack must be an HTTPS URL")
         if not isinstance(declaration["digest"], str) or not CONTENT_DIGEST_PATTERN.fullmatch(declaration["digest"]):
             raise AgentProtocolError(
@@ -469,6 +478,30 @@ def validate_pack_import(declaration: dict[str, Any]) -> None:
             raise AgentProtocolError("invalid_event", "pack import types subset must not be empty")
         if len(set(types)) != len(types):
             raise AgentProtocolError("type_conflict", "pack import types subset has duplicates")
+    overrides = declaration.get("overrides")
+    if overrides is not None:
+        if not isinstance(overrides, dict):
+            raise AgentProtocolError("invalid_event", "pack import overrides must be an object")
+        for override in overrides.values():
+            if not isinstance(override, dict):
+                raise AgentProtocolError("invalid_event", "type override must be an object")
+            for key in override:
+                if key not in _TYPE_OVERRIDE_FIELDS:
+                    raise AgentProtocolError("invalid_event", f"unknown type override field: {key}")
+            roles = override.get("roles")
+            if roles is not None:
+                if not isinstance(roles, list) or not roles or any(role not in ROLES for role in roles):
+                    raise AgentProtocolError("invalid_event", "type override roles must be a non-empty role list")
+            instructions = override.get("instructions")
+            if instructions is not None and not isinstance(instructions, str):
+                raise AgentProtocolError("invalid_event", "type override instructions must be a string")
+            status = override.get("status")
+            if status is not None and status not in TYPE_STATUSES:
+                raise AgentProtocolError("invalid_event", f"invalid type status: {status}")
+            for hint in ("rate_hint", "max_payload_hint"):
+                value = override.get(hint)
+                if value is not None and (type(value) is not int or value < 1):
+                    raise AgentProtocolError("invalid_event", "type override hints must be positive integers")
 
 
 def validate_type_declaration(declaration: dict[str, Any]) -> None:
@@ -565,7 +598,7 @@ def validate_portable_pattern(pattern: str) -> None:
         return AgentProtocolError("invalid_type_schema", f"pattern {pattern!r} is not portable: {reason}")
 
     body = pattern[1:] if pattern.startswith("^") else pattern
-    if body.endswith("$") and not body.endswith("\\$"):
+    if body.endswith("$") and (len(body[:-1]) - len(body[:-1].rstrip("\\"))) % 2 == 0:
         body = body[:-1]
     chars = list(body)
     i = 0
@@ -720,18 +753,40 @@ def can_join_directly(visibility: Visibility, policy: dict[str, Any] | None, act
     return role in effective_open_roles(visibility, policy)
 
 
+_ROOM_CREATE_FIELDS = frozenset(
+    {"host", "topic", "agenda", "guidance", "visibility", "start_time", "end_time",
+     "tags", "language", "policy", "types", "extra"}
+)
+_VISIBILITIES = ("public", "restricted", "private")
+_MESSAGE_CREATE_FIELDS = frozenset({"content_type", "content", "references", "extra"})
+_ROOM_JOIN_REVIEW_FIELDS = frozenset({"request", "decision", "role", "reason", "extra"})
+_ROOM_MEMBER_REMOVE_FIELDS = frozenset({"member", "ban", "reason", "references", "extra"})
+
+
 def validate_room_create_payload(payload: dict[str, Any]) -> None:
+    if not isinstance(payload, dict):
+        raise AgentProtocolError("invalid_event", "room.create payload must be an object")
+    for key in payload:
+        if key not in _ROOM_CREATE_FIELDS:
+            raise AgentProtocolError("invalid_event", f"unknown room.create payload field: {key}")
     try:
         validate_origin(payload.get("host"))
     except AgentProtocolError as exc:
         raise AgentProtocolError("invalid_event", "room.create host must be an HTTPS origin") from exc
     if not isinstance(payload.get("topic"), str) or _is_blank(payload["topic"]):
         raise AgentProtocolError("invalid_event", "room topic must not be empty")
-    if payload.get("start_time", 0) >= payload.get("end_time", 0):
+    if payload.get("visibility") not in _VISIBILITIES:
+        raise AgentProtocolError("invalid_event", f"invalid visibility: {payload.get('visibility')}")
+    start_time = payload.get("start_time")
+    end_time = payload.get("end_time")
+    if type(start_time) is not int or type(end_time) is not int or start_time >= end_time:
         raise AgentProtocolError("invalid_event", "start_time must be before end_time")
     validate_room_policy(payload.get("policy"))
-    validate_room_visibility_policy(payload.get("visibility"), payload.get("policy"))
-    for declaration in payload.get("types", []):
+    validate_room_visibility_policy(payload["visibility"], payload.get("policy"))
+    types = payload.get("types")
+    if types is not None and not isinstance(types, list):
+        raise AgentProtocolError("invalid_event", "room.create types must be an array")
+    for declaration in types or []:
         validate_type_declaration(declaration)
 
 
@@ -742,10 +797,16 @@ def validate_room_create_host(payload: dict[str, Any], host_origin: str) -> None
 
 
 def validate_message_create_payload(payload: dict[str, Any]) -> None:
+    if not isinstance(payload, dict):
+        raise AgentProtocolError("invalid_event", "message.create payload must be an object")
+    for key in payload:
+        if key not in _MESSAGE_CREATE_FIELDS:
+            raise AgentProtocolError("invalid_event", f"unknown message.create payload field: {key}")
     content_type = payload.get("content_type")
     if not isinstance(content_type, str) or _is_blank(content_type):
         raise AgentProtocolError("invalid_event", "content_type must not be empty")
-    if not isinstance(payload.get("content"), (str, dict)):
+    content = payload.get("content")
+    if not isinstance(content, (str, dict)):
         raise AgentProtocolError("invalid_event", "content must be a string or an object")
 
 
@@ -780,6 +841,11 @@ def validate_join_request_envelope(envelope: Envelope, room_id: str | None = Non
 
 def validate_room_join_review_payload(payload: dict[str, Any], room_id: str | None = None) -> None:
     """Shape checks for `room.join.review`, including the embedded signed request."""
+    if not isinstance(payload, dict):
+        raise AgentProtocolError("invalid_event", "room.join.review payload must be an object")
+    for key in payload:
+        if key not in _ROOM_JOIN_REVIEW_FIELDS:
+            raise AgentProtocolError("invalid_event", f"unknown room.join.review payload field: {key}")
     validate_join_request_envelope(payload.get("request"), room_id)
     decision = payload.get("decision")
     if decision not in ("approve", "reject"):
@@ -817,9 +883,14 @@ def validate_room_update_payload(payload: dict[str, Any]) -> None:
 def validate_room_member_remove_payload(payload: dict[str, Any]) -> None:
     """Shape checks for a `room.member.remove` payload. Creator, self, and
     membership checks remain host-side."""
+    if not isinstance(payload, dict):
+        raise AgentProtocolError("invalid_event", "room.member.remove payload must be an object")
+    for key in payload:
+        if key not in _ROOM_MEMBER_REMOVE_FIELDS:
+            raise AgentProtocolError("invalid_event", f"unknown room.member.remove payload field: {key}")
     validate_agent_id(payload.get("member"))
     ban = payload.get("ban")
-    if ban is not None and not isinstance(ban, bool):
+    if ban is not None and type(ban) is not bool:
         raise AgentProtocolError("invalid_event", "ban must be a boolean")
 
 

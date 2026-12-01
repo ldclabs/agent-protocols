@@ -106,6 +106,8 @@ def generate():
     cases = []
     for value, valid in [('a', True), ('a\n', False), ('a\r', False), ('a\u2028', False)]:
         cases.append({'name': 'absolute end ' + repr(value), 'schema': {'type': 'string', 'pattern': '^a$'}, 'value': value, 'valid': valid})
+    for value, valid in [('a\\', True), ('a\\\n', False), ('a', False)]:
+        cases.append({'name': 'escaped backslash before end ' + repr(value), 'schema': {'type': 'string', 'pattern': '^a\\\\$'}, 'value': value, 'valid': valid})
     cases.append({'name': 'unanchored search', 'schema': {'pattern': 'a'}, 'value': 'a\n', 'valid': True})
     schema = {'type': 'object', 'patternProperties': {'^a$': {'type': 'integer'}},
               'properties': {'copy': {'$ref': '#/patternProperties/%5Ea%24'}}, 'additionalProperties': False}

@@ -575,3 +575,51 @@ test("batch and search responses reject duplicate events", () => {
     code("invalid_response"),
   );
 });
+test("discovery rejects query/fragment endpoints and Knowledge JSON enforces 128-level depth", () => {
+  for (const bad of [
+    `${service}/custom/events?`,
+    `${service}/custom/events?x=1`,
+    `${service}/custom/events#`,
+    `${service}/custom/events#frag`,
+  ]) {
+    assert.throws(
+      () =>
+        k.validateKnowledgeDiscovery(
+          { ...discovery, endpoints: { ...discovery.endpoints, events: bad } },
+          service,
+        ),
+      code("invalid_discovery"),
+    );
+  }
+  const nest = (levels: number): unknown => {
+    let v: unknown = 0;
+    for (let i = 0; i < levels; i++) v = [v];
+    return v;
+  };
+  const signer = AgentSigner.fromSeed(
+    Buffer.from(vectors.seeds[vectors.fixtures.original.signer], "hex"),
+  );
+  const basePayload = structuredClone(
+    env("original").event.payload,
+  ) as k.KnowledgePublishPayload;
+  // Envelope -> event -> payload -> extra already uses 3 object levels inside validateKnowledgeEnvelope:
+  // jsonCheck starts at payload/event, so test parseKnowledgeEnvelope raw depth directly.
+  const okEvent = signer.signEvent(
+    k.knowledgePublishEvent(signer.agentId(), vectors.now, 2001, {
+      ...basePayload,
+      extra: { nested: nest(123) },
+    }),
+  );
+  assert.equal(k.parseKnowledgeEnvelope(JSON.stringify(okEvent)).hash, okEvent.hash);
+  const tooDeep = signer.signEvent(
+    k.knowledgePublishEvent(signer.agentId(), vectors.now, 2002, {
+      ...basePayload,
+      extra: { nested: nest(124) },
+    }),
+  );
+  assert.throws(
+    () => k.parseKnowledgeEnvelope(JSON.stringify(tooDeep)),
+    code("invalid_event"),
+  );
+});
+

@@ -224,13 +224,17 @@ class MailRelayStore:
     """
     def __init__(self, origin: str, *, nonce_store: NonceStore | None = None,
                  max_packets: int = 10000, max_bytes: int = 64 * MAIL_MAX_PACKET_BYTES,
+                 max_tombstones: int | None = None,
                  max_body_bytes: int = MAIL_MAX_PACKET_BYTES + 65536):
         validate_origin(origin)
+        resolved_tombstones = 10 * max_packets if max_tombstones is None else max_tombstones
         _require(type(max_packets) is int and max_packets > 0 and type(max_bytes) is int and max_bytes > 0
+                 and type(resolved_tombstones) is int and resolved_tombstones > 0
                  and type(max_body_bytes) is int and max_body_bytes >= MAIL_MAX_PACKET_BYTES,
                  'invalid_request', 'invalid relay limits')
         self.origin = origin
         self.max_packets, self.max_bytes, self.max_body_bytes = max_packets, max_bytes, max_body_bytes
+        self.max_tombstones = resolved_tombstones
         self.nonce_store = nonce_store if nonce_store is not None else MemoryNonceStore()
         self._lock = threading.RLock()
         self._boxes: dict[str, _Mailbox] = {}
@@ -297,7 +301,10 @@ class MailRelayStore:
             _require(packet['event']['created_at'] <= now + MAIL_FUTURE_SKEW_MS, 'timestamp_out_of_window', 'packet is future-dated')
             _require(size <= c['max_packet_bytes'], 'payload_too_large', 'packet exceeds card limit')
             box.drop_expired(now)
-            _require(len(box.packets) < self.max_packets and box.bytes + size <= self.max_bytes and box.last_seq < MAX_SAFE_NONCE,
+            for tid in [tid for tid, t in box.tombstones.items() if now >= t['expires_at']]:
+                del box.tombstones[tid]
+            _require(len(box.packets) < self.max_packets and len(box.tombstones) < self.max_tombstones
+                     and box.bytes + size <= self.max_bytes and box.last_seq < MAX_SAFE_NONCE,
                      'rate_limited', 'mailbox storage quota exhausted')
             _require(packet['event']['actor'] not in box.blocked_senders, 'permission_denied', 'sender not admitted')
             box.last_seq += 1
@@ -354,9 +361,12 @@ class MailRelayStore:
             _require(cursor is None or (isinstance(cursor, str) and _CURSOR.fullmatch(cursor) is not None
                                         and int(cursor) <= MAX_SAFE_NONCE), 'invalid_request', 'invalid cursor')
             after = 0 if cursor is None else int(cursor)
-            matching = (record for record, _ in box.packets.values()
-                        if record['seq'] > after and now < record['packet']['event']['payload']['header']['expires_at'])
-            rows = list(islice(matching, limit + 1))
+            matching = sorted(
+                (record for record, _ in box.packets.values()
+                 if record['seq'] > after and now < record['packet']['event']['payload']['header']['expires_at']),
+                key=lambda r: r['seq'],
+            )
+            rows = matching[:limit + 1]
             page = {'result': copy.deepcopy(rows[:limit])}
             if len(rows) > limit:
                 page['next_cursor'] = str(rows[limit - 1]['seq'])
@@ -388,7 +398,7 @@ class MailRelayStore:
         with self._lock:
             return {'version': 1, 'origin': self.origin, 'mailboxes': [
                 {'current': copy.deepcopy(box.current), 'last_seq': box.last_seq, 'blocked_senders': sorted(box.blocked_senders),
-                 'packets': [copy.deepcopy(record) for record, _ in box.packets.values()],
+                 'packets': [copy.deepcopy(record) for record, _ in sorted(box.packets.values(), key=lambda item: item[0]['seq'])],
                  'tombstones': [{'packet_id': pid, **t} for pid, t in box.tombstones.items()]}
                 for box in self._boxes.values()]}
 
@@ -399,7 +409,7 @@ class MailRelayStore:
         for saved in state['mailboxes']:
             box = _Mailbox(copy.deepcopy(saved['current']), saved['last_seq'])
             box.blocked_senders = set(saved['blocked_senders'])
-            for record in saved['packets']:
+            for record in sorted(saved['packets'], key=lambda r: r['seq']):
                 size = len(_jcs(record['packet']))
                 box.packets[record['packet_id']] = (copy.deepcopy(record), size)
                 box.bytes += size

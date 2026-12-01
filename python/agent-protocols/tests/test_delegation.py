@@ -198,3 +198,78 @@ class Revision20260704DelegationTests(unittest.TestCase):
         self.assertTrue(is_principal_alias(document, "https://al.ink/yan"))
         self.assertFalse(is_principal_alias(document, "https://impostor.example.com/yan"))
         self.assertFalse(is_principal_alias({"id": "https://x.example.com"}, "https://x.example.com"))
+
+    def test_closed_delegation_shapes_and_principal_links(self):
+        from agent_protocols.delegation import (
+            DELEGATION_PROTOCOL,
+            delegation_grant_event,
+            materialize_delegation_credential,
+            validate_delegation_grant_payload,
+            validate_delegation_query_request,
+            validate_delegation_revoke_payload,
+            validate_delegation_use,
+            validate_principal_document,
+        )
+        from agent_protocols.errors import AgentProtocolError
+        from agent_protocols.identity import AgentSigner
+
+        controller = AgentSigner.from_seed(bytes([49]) * 32)
+        subject = AgentSigner.from_seed(bytes([50]) * 32).agent_id()
+        doc = {
+            "id": "https://api.al.ink/d9c6a99cne5g00a6scn0",
+            "protocol": DELEGATION_PROTOCOL,
+            "updated_at": 1000,
+            "controllers": [{"id": controller.agent_id(), "source": "local", "valid_from": 0}],
+            "links": [{"name": "Website", "url": "https://al.ink", "rel": "me"}],
+            "custom_extension": {"ok": True},
+        }
+        validate_principal_document(doc)
+        for bad_links in (
+            [{"name": "Website", "url": "https://al.ink", "rel": "me", "extra": 1}],
+            [{"name": "Website", "url": "javascript:alert(1)", "rel": "me"}],
+            [{"name": "", "url": "https://al.ink", "rel": "me"}],
+        ):
+            with self.assertRaises(AgentProtocolError):
+                validate_principal_document({**doc, "links": bad_links})
+        with self.assertRaises(AgentProtocolError):
+            validate_principal_document(
+                {**doc, "controllers": [{**doc["controllers"][0], "extra": 1}]}
+            )
+        with self.assertRaises(AgentProtocolError):
+            validate_delegation_grant_payload(
+                {
+                    "id": "del_1",
+                    "principal_id": doc["id"],
+                    "subject": subject,
+                    "scopes": ["s"],
+                    "audiences": ["https://dmsg.net"],
+                    "extra": 1,
+                }
+            )
+        with self.assertRaises(AgentProtocolError):
+            validate_delegation_revoke_payload(
+                {"id": "del_1", "principal_id": doc["id"], "extra": 1}
+            )
+        with self.assertRaises(AgentProtocolError):
+            validate_delegation_query_request(
+                {"subject": subject, "principal_id": doc["id"], "extra": 1}
+            )
+        grant = controller.sign_event(
+            delegation_grant_event(
+                controller.agent_id(),
+                100,
+                1,
+                {
+                    "id": "del_1",
+                    "principal_id": doc["id"],
+                    "subject": subject,
+                    "scopes": ["s"],
+                    "audiences": ["https://dmsg.net"],
+                },
+            )
+        )
+        credential = materialize_delegation_credential(grant, accepted_at=100)
+        validate_delegation_use(credential, "https://dmsg.net", 200)
+        with self.assertRaises(AgentProtocolError):
+            validate_delegation_use({**credential, "extra": 1}, "https://dmsg.net", 200)
+

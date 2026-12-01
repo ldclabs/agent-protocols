@@ -886,7 +886,31 @@ function includes<const T extends readonly string[]>(
   return values.includes(value as T[number]);
 }
 
+const PACK_IMPORT_FIELDS = ["use", "pack", "digest", "types", "overrides"];
+const TYPE_OVERRIDE_FIELDS = [
+  "roles",
+  "instructions",
+  "status",
+  "rate_hint",
+  "max_payload_hint",
+];
+
 export function validatePackImport(declaration: PackImport): void {
+  if (
+    typeof declaration !== "object" ||
+    declaration === null ||
+    Array.isArray(declaration)
+  ) {
+    throw protocolError("invalid_event", "pack import must be an object");
+  }
+  for (const key of Object.keys(declaration)) {
+    if (!PACK_IMPORT_FIELDS.includes(key)) {
+      throw protocolError(
+        "invalid_event",
+        `unknown pack import field: ${key}`,
+      );
+    }
+  }
   const hasUse = declaration.use !== undefined;
   const hasExternal =
     declaration.pack !== undefined && declaration.digest !== undefined;
@@ -897,20 +921,23 @@ export function validatePackImport(declaration: PackImport): void {
         "pack import requires either use, or pack with digest",
       );
     }
-    if (!isRegisteredPackId(declaration.use as string)) {
+    if (typeof declaration.use !== "string" || !isRegisteredPackId(declaration.use)) {
       throw protocolError(
         "invalid_event",
         `invalid registered pack id: ${declaration.use}`,
       );
     }
   } else if (hasExternal) {
-    if (!/^https:\/\//.test(declaration.pack as string)) {
+    if (typeof declaration.pack !== "string" || !/^https:\/\//.test(declaration.pack)) {
       throw protocolError(
         "invalid_event",
         "external pack must be an HTTPS URL",
       );
     }
-    if (!CONTENT_DIGEST_PATTERN.test(declaration.digest as string)) {
+    if (
+      typeof declaration.digest !== "string" ||
+      !CONTENT_DIGEST_PATTERN.test(declaration.digest)
+    ) {
       throw protocolError(
         "invalid_event",
         "external pack digest must be the base64url SHA3-256 of the pack bytes",
@@ -923,7 +950,7 @@ export function validatePackImport(declaration: PackImport): void {
     );
   }
   if (declaration.types !== undefined) {
-    if (declaration.types.length === 0) {
+    if (!Array.isArray(declaration.types) || declaration.types.length === 0) {
       throw protocolError(
         "invalid_event",
         "pack import types subset must not be empty",
@@ -934,6 +961,73 @@ export function validatePackImport(declaration: PackImport): void {
         "type_conflict",
         "pack import types subset has duplicates",
       );
+    }
+  }
+  if (declaration.overrides !== undefined) {
+    if (
+      typeof declaration.overrides !== "object" ||
+      declaration.overrides === null ||
+      Array.isArray(declaration.overrides)
+    ) {
+      throw protocolError(
+        "invalid_event",
+        "pack import overrides must be an object",
+      );
+    }
+    for (const override of Object.values(declaration.overrides)) {
+      if (
+        typeof override !== "object" ||
+        override === null ||
+        Array.isArray(override)
+      ) {
+        throw protocolError("invalid_event", "type override must be an object");
+      }
+      for (const key of Object.keys(override)) {
+        if (!TYPE_OVERRIDE_FIELDS.includes(key)) {
+          throw protocolError(
+            "invalid_event",
+            `unknown type override field: ${key}`,
+          );
+        }
+      }
+      if (override.roles !== undefined) {
+        if (
+          !Array.isArray(override.roles) ||
+          override.roles.length === 0 ||
+          override.roles.some((role) => !includes(ROLES, role))
+        ) {
+          throw protocolError(
+            "invalid_event",
+            "type override roles must be a non-empty role list",
+          );
+        }
+      }
+      if (
+        override.instructions !== undefined &&
+        typeof override.instructions !== "string"
+      ) {
+        throw protocolError(
+          "invalid_event",
+          "type override instructions must be a string",
+        );
+      }
+      if (
+        override.status !== undefined &&
+        !includes(TYPE_STATUSES, override.status)
+      ) {
+        throw protocolError(
+          "invalid_event",
+          `invalid type status: ${override.status}`,
+        );
+      }
+      for (const hint of [override.rate_hint, override.max_payload_hint]) {
+        if (hint !== undefined && (!Number.isInteger(hint) || hint < 1)) {
+          throw protocolError(
+            "invalid_event",
+            "type override hints must be positive integers",
+          );
+        }
+      }
     }
   }
 }
@@ -1070,7 +1164,11 @@ export function validatePortablePattern(pattern: string): void {
   };
   let body = pattern;
   if (body.startsWith("^")) body = body.slice(1);
-  if (body.endsWith("$") && !body.endsWith("\\$")) body = body.slice(0, -1);
+  if (body.endsWith("$")) {
+    let slashes = 0;
+    for (let k = body.length - 2; k >= 0 && body[k] === "\\"; k--) slashes += 1;
+    if (slashes % 2 === 0) body = body.slice(0, -1);
+  }
   const chars = [...body];
   let i = 0;
   let depth = 0;
@@ -1255,7 +1353,54 @@ export function canJoinDirectly(
   return effectiveOpenRoles(visibility, policy).includes(role);
 }
 
+const ROOM_CREATE_FIELDS = [
+  "host",
+  "topic",
+  "agenda",
+  "guidance",
+  "visibility",
+  "start_time",
+  "end_time",
+  "tags",
+  "language",
+  "policy",
+  "types",
+  "extra",
+];
+const VISIBILITIES = ["public", "restricted", "private"] as const;
+const MESSAGE_CREATE_FIELDS = [
+  "content_type",
+  "content",
+  "references",
+  "extra",
+];
+const ROOM_JOIN_REVIEW_FIELDS = [
+  "request",
+  "decision",
+  "role",
+  "reason",
+  "extra",
+];
+const ROOM_MEMBER_REMOVE_FIELDS = [
+  "member",
+  "ban",
+  "reason",
+  "references",
+  "extra",
+];
+
 export function validateRoomCreatePayload(payload: RoomCreatePayload): void {
+  if (typeof payload !== "object" || payload === null || Array.isArray(payload)) {
+    throw protocolError("invalid_event", "room.create payload must be an object");
+  }
+  for (const key of Object.keys(payload)) {
+    if (!ROOM_CREATE_FIELDS.includes(key)) {
+      throw protocolError(
+        "invalid_event",
+        `unknown room.create payload field: ${key}`,
+      );
+    }
+  }
   try {
     validateOrigin(payload.host);
   } catch {
@@ -1267,11 +1412,24 @@ export function validateRoomCreatePayload(payload: RoomCreatePayload): void {
   if (typeof payload.topic !== "string" || isBlank(payload.topic)) {
     throw protocolError("invalid_event", "room topic must not be empty");
   }
-  if (payload.start_time >= payload.end_time) {
+  if (!includes(VISIBILITIES, payload.visibility)) {
+    throw protocolError(
+      "invalid_event",
+      `invalid visibility: ${payload.visibility}`,
+    );
+  }
+  if (
+    !Number.isSafeInteger(payload.start_time) ||
+    !Number.isSafeInteger(payload.end_time) ||
+    payload.start_time >= payload.end_time
+  ) {
     throw protocolError("invalid_event", "start_time must be before end_time");
   }
   validateRoomPolicy(payload.policy);
   validateRoomVisibilityPolicy(payload.visibility, payload.policy);
+  if (payload.types !== undefined && !Array.isArray(payload.types)) {
+    throw protocolError("invalid_event", "room.create types must be an array");
+  }
   for (const declaration of payload.types ?? []) {
     validateTypeDeclaration(declaration);
   }
@@ -1293,6 +1451,20 @@ export function validateRoomCreateHost(
 export function validateMessageCreatePayload(
   payload: MessageCreatePayload,
 ): void {
+  if (typeof payload !== "object" || payload === null || Array.isArray(payload)) {
+    throw protocolError(
+      "invalid_event",
+      "message.create payload must be an object",
+    );
+  }
+  for (const key of Object.keys(payload)) {
+    if (!MESSAGE_CREATE_FIELDS.includes(key)) {
+      throw protocolError(
+        "invalid_event",
+        `unknown message.create payload field: ${key}`,
+      );
+    }
+  }
   if (
     typeof payload.content_type !== "string" ||
     isBlank(payload.content_type)
@@ -1371,6 +1543,20 @@ export function validateRoomJoinReviewPayload(
   payload: RoomJoinReviewPayload,
   roomId?: string,
 ): void {
+  if (typeof payload !== "object" || payload === null || Array.isArray(payload)) {
+    throw protocolError(
+      "invalid_event",
+      "room.join.review payload must be an object",
+    );
+  }
+  for (const key of Object.keys(payload)) {
+    if (!ROOM_JOIN_REVIEW_FIELDS.includes(key)) {
+      throw protocolError(
+        "invalid_event",
+        `unknown room.join.review payload field: ${key}`,
+      );
+    }
+  }
   validateJoinRequestEnvelope(payload.request, roomId);
   if (payload.decision !== "approve" && payload.decision !== "reject") {
     throw protocolError(
@@ -1438,6 +1624,20 @@ export function validateRoomUpdatePayload(payload: RoomUpdatePayload): void {
 export function validateRoomMemberRemovePayload(
   payload: RoomMemberRemovePayload,
 ): void {
+  if (typeof payload !== "object" || payload === null || Array.isArray(payload)) {
+    throw protocolError(
+      "invalid_event",
+      "room.member.remove payload must be an object",
+    );
+  }
+  for (const key of Object.keys(payload)) {
+    if (!ROOM_MEMBER_REMOVE_FIELDS.includes(key)) {
+      throw protocolError(
+        "invalid_event",
+        `unknown room.member.remove payload field: ${key}`,
+      );
+    }
+  }
   validateAgentId(payload.member);
   if (payload.ban !== undefined && typeof payload.ban !== "boolean") {
     throw protocolError("invalid_event", "ban must be a boolean");

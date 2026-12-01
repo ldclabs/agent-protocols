@@ -301,7 +301,6 @@ function jsonCheck(value: unknown, code = "invalid_event"): void {
   try {
     const visited = new Set<object>();
     const inspect = (input: unknown, depth: number): void => {
-      if (depth > 256) throw new Error("nesting limit");
       if (
         input === null ||
         typeof input === "boolean" ||
@@ -318,6 +317,7 @@ function jsonCheck(value: unknown, code = "invalid_event"): void {
       }
       if (typeof input !== "object" || visited.has(input))
         throw new Error("non-JSON value");
+      if (depth >= 127) throw new Error("nesting limit");
       const prototype = Object.getPrototypeOf(input);
       if (
         !Array.isArray(input) &&
@@ -924,6 +924,7 @@ export function validateKnowledgeDiscovery(
     validateOrigin(d.service);
     if (d.service !== origin) throw new Error();
     for (const endpoint of Object.values(d.endpoints ?? {})) {
+      if (endpoint.includes("?") || endpoint.includes("#")) throw new Error();
       const url = https(endpoint);
       if (url.origin !== origin || url.search || url.hash) throw new Error();
     }

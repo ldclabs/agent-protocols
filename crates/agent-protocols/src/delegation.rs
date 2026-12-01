@@ -40,6 +40,7 @@ pub enum DelegationStatus {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct PrincipalLink {
     pub name: String,
     pub url: String,
@@ -73,6 +74,7 @@ impl PrincipalDescriptor {
 
 /// Same type for active and retired bindings. Missing delegation means signing-only.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct Controller {
     pub id: AgentId,
     pub source: String,
@@ -167,6 +169,7 @@ pub struct PrincipalDocument {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct DelegationGrantPayload {
     pub id: String,
     pub principal_id: String,
@@ -206,6 +209,7 @@ impl DelegationGrantPayload {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct DelegationRevokePayload {
     pub id: String,
     pub principal_id: String,
@@ -221,6 +225,7 @@ pub enum DelegationPayload {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct DelegationCredential {
     pub id: String,
     pub protocol: String,
@@ -265,6 +270,7 @@ pub struct DelegationServiceEndpoints {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct DelegationQueryRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subject: Option<AgentId>,
@@ -400,6 +406,11 @@ pub fn validate_principal_document(document: &PrincipalDocument) -> Result<()> {
     strings(&document.aliases, "aliases", true)?;
     for alias in &document.aliases {
         validate_https_url(alias, "alias")?;
+    }
+    for link in &document.links {
+        validate_non_empty(&link.name, "link.name")?;
+        validate_non_empty(&link.rel, "link.rel")?;
+        validate_http_or_https_url(&link.url, "link.url")?;
     }
     if let Some(url) = &document.avatar_url {
         validate_https_url(url, "avatar_url")?;
@@ -1078,6 +1089,18 @@ fn validate_https_url(value: &str, field: &str) -> Result<()> {
     } else {
         Err(SdkError::InvalidPayload(format!(
             "{field} must be an HTTPS URL"
+        )))
+    }
+}
+
+fn validate_http_or_https_url(value: &str, field: &str) -> Result<()> {
+    let parsed = Url::parse(value)
+        .map_err(|_| SdkError::InvalidPayload(format!("{field} must be an HTTP(S) URL")))?;
+    if matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some() {
+        Ok(())
+    } else {
+        Err(SdkError::InvalidPayload(format!(
+            "{field} must be an HTTP(S) URL"
         )))
     }
 }

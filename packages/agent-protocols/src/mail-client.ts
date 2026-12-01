@@ -227,11 +227,12 @@ export class MailClient {
       );
     const declared = response.headers.get("content-length");
     if (declared !== null && Number(declared) > this.maxResponseBytes)
-      throw protocolError("invalid_response", "response too large");
+      throw protocolError("payload_too_large", "response too large");
     const reader = response.body?.getReader();
-    const chunks: Uint8Array[] = [];
-    let count = 0;
+    let bytes: Uint8Array;
     if (reader) {
+      const chunks: Uint8Array[] = [];
+      let count = 0;
       try {
         for (;;) {
           const r = await reader.read();
@@ -239,19 +240,23 @@ export class MailClient {
           count += r.value.length;
           if (count > this.maxResponseBytes) {
             await reader.cancel();
-            throw protocolError("invalid_response", "response too large");
+            throw protocolError("payload_too_large", "response too large");
           }
           chunks.push(r.value);
         }
       } finally {
         reader.releaseLock();
       }
-    }
-    const bytes = new Uint8Array(count);
-    let at = 0;
-    for (const c of chunks) {
-      bytes.set(c, at);
-      at += c.length;
+      bytes = new Uint8Array(count);
+      let at = 0;
+      for (const c of chunks) {
+        bytes.set(c, at);
+        at += c.length;
+      }
+    } else {
+      bytes = new Uint8Array(await response.arrayBuffer());
+      if (bytes.length > this.maxResponseBytes)
+        throw protocolError("payload_too_large", "response too large");
     }
     let text: string;
     try {

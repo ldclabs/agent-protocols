@@ -366,6 +366,11 @@ class DelegationClient:
             return document
         canonical, resolved_url = self._read_principal(document["id"])
         validate_principal_resolution(canonical, resolved_url)
+        if canonical.get("id") != document.get("id"):
+            raise AgentProtocolError(
+                "invalid_principal",
+                f"principal copy id {document.get('id')} resolved to {canonical.get('id')}",
+            )
         return canonical
 
     def delegation(self, delegation_id: str) -> dict[str, Any]:

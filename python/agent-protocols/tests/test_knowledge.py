@@ -285,3 +285,28 @@ def test_fractional_read_integer_fields_remain_invalid():
         with pytest.raises(AgentProtocolError):
             store.search({'mode': 'lexical', 'text': 'cache', 'limit': value}, candidates=[],
                          ranking={'mode': 'lexical', 'id': 'x'}, coverage={'exhaustive': True, 'reasons': []})
+
+
+def test_discovery_rejects_query_or_fragment_and_enforces_128_depth():
+    discovery = {
+        'protocol': k.KNOWLEDGE_PROTOCOL,
+        'service': ORIGIN,
+        'endpoints': {'events': f'{ORIGIN}/custom/events'},
+    }
+    for bad in (f'{ORIGIN}/custom/events?', f'{ORIGIN}/custom/events?x=1',
+                f'{ORIGIN}/custom/events#', f'{ORIGIN}/custom/events#frag'):
+        assert code(lambda: k.validate_knowledge_discovery(
+            {**discovery, 'endpoints': {'events': bad}}, ORIGIN
+        )) == 'invalid_discovery'
+
+    def nest(levels):
+        v = 0
+        for _ in range(levels):
+            v = [v]
+        return v
+
+    ok = signed(30, extra={'nested': nest(123)})
+    assert k.parse_knowledge_envelope(json.dumps(ok))['hash'] == ok['hash']
+    too_deep = signed(31, extra={'nested': nest(124)})
+    assert code(lambda: k.parse_knowledge_envelope(json.dumps(too_deep))) == 'invalid_event'
+

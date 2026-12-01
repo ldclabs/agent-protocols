@@ -1331,3 +1331,67 @@ fn custom_watch_survives_restart_and_enqueues_only_matching_records() {
             .unwrap();
     assert_eq!(inbox["items"].as_array().unwrap().len(), 1);
 }
+
+#[test]
+fn pack_imports_materialize_registered_packs_into_room_types() {
+    let creator = signer(5);
+    let mut create_payload = RoomCreatePayload::new(HOST, "Room", Visibility::Public, 1, 2000);
+    create_payload.types = Some(vec![serde_json::from_value(json!({
+        "use": "adp:deliberation/1.0",
+        "types": ["poll.create", "poll.vote"],
+        "overrides": {"poll.vote": {"roles": ["moderator", "speaker", "observer"]}}
+    }))
+    .unwrap()]);
+    let create = creator
+        .sign_event(room_create_event(creator.agent_id(), 100, 1, create_payload))
+        .unwrap();
+    let mut room = room_response("room1", &creator);
+    room.envelope = Some(create);
+    room.types = Vec::new();
+
+    let mut connector = LocalConnector::new(signer(1));
+    connector.add_host(allowed(HOST));
+    connector.accept_room_response(HOST, room);
+
+    let define = record(
+        &creator,
+        event_type::TYPE_DEFINE,
+        2,
+        1,
+        HEAD,
+        2,
+        HEAD,
+        json!({"use": "adp:reactions/1.0"}),
+    );
+    let define_hash = define.hash.clone();
+    connector.apply_record(define).unwrap();
+
+    let reaction = record(
+        &creator,
+        "reaction.create",
+        3,
+        2,
+        &define_hash,
+        3,
+        &define_hash,
+        json!({"target_event_id": HEAD, "reaction": "+1"}),
+    );
+    connector.apply_record(reaction).unwrap();
+
+    let local = connector.local_room(&key()).unwrap();
+    let type_names: Vec<&str> = local.room.types.iter().map(|d| d.name.as_str()).collect();
+    assert_eq!(type_names, vec!["poll.create", "poll.vote", "reaction.create"]);
+    let poll_vote = local
+        .room
+        .types
+        .iter()
+        .find(|d| d.name == "poll.vote")
+        .unwrap();
+    assert_eq!(
+        poll_vote.roles.as_ref().unwrap(),
+        &vec![Role::Moderator, Role::Speaker, Role::Observer]
+    );
+    // reaction.create was materialized as a signal, so seq 3 kept head_seq at 2.
+    assert_eq!(local.head_seq, 2);
+}
+

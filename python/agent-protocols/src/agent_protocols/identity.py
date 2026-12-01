@@ -27,6 +27,7 @@ DEFAULT_LIVE_WRITE_WINDOW_MS = 300_000
 # receiver's clock stays inside the window for two windows after acceptance.
 DEFAULT_NONCE_TTL_MS = 2 * DEFAULT_LIVE_WRITE_WINDOW_MS
 DEFAULT_REQUEST_JWT_TTL_SECS = 300
+DEFAULT_REQUEST_JWT_SKEW_SECS = 60
 MAX_NONCE_HEADER = "Max-Seen-Nonce"
 MAX_SAFE_NONCE = 0x1FFFFFFFFFFFFF
 # Largest accepted Max-Seen-Nonce jump beyond max(next_nonce, now)
@@ -517,16 +518,18 @@ def parse_strict_json(text: str | bytes) -> Any:
 
 def _reject_unpaired_surrogates(value: Any, depth: int, fail: Callable[[str], AgentProtocolError]) -> None:
     # json.loads joins escaped surrogate pairs, so any surrogate left is unpaired.
-    if depth > 256:
-        raise fail("nesting too deep")
     if isinstance(value, str):
         if any(0xD800 <= ord(ch) <= 0xDFFF for ch in value):
             raise fail("unpaired surrogate in string")
     elif isinstance(value, dict):
+        if depth >= 127:
+            raise fail("nesting too deep")
         for key, item in value.items():
-            _reject_unpaired_surrogates(key, depth + 1, fail)
+            _reject_unpaired_surrogates(key, 0, fail)
             _reject_unpaired_surrogates(item, depth + 1, fail)
     elif isinstance(value, list):
+        if depth >= 127:
+            raise fail("nesting too deep")
         for item in value:
             _reject_unpaired_surrogates(item, depth + 1, fail)
 
@@ -610,39 +613,60 @@ def create_request_jwt_claims(agent_id: AgentId, binding: RequestBinding, issued
     }
 
 
-def verify_request_jwt(token: str, *, audience: str, now_secs: int | None = None, max_ttl_secs: int = DEFAULT_REQUEST_JWT_TTL_SECS) -> dict[str, Any]:
+def verify_request_jwt(
+    token: str,
+    *,
+    audience: str,
+    now_secs: int | None = None,
+    max_ttl_secs: int = DEFAULT_REQUEST_JWT_TTL_SECS,
+    max_clock_skew_secs: int = DEFAULT_REQUEST_JWT_SKEW_SECS,
+) -> dict[str, Any]:
+    if not isinstance(token, str):
+        raise AgentProtocolError("invalid_token", "expected three compact JWS parts")
     parts = token.split(".")
     if len(parts) != 3:
-        raise AgentProtocolError("invalid_jwt", "expected three compact JWS parts")
+        raise AgentProtocolError("invalid_token", "expected three compact JWS parts")
     header = _jwt_segment(parts[0])
     claims = _jwt_segment(parts[1])
-    signature = _base64url_decode(parts[2])
+    try:
+        signature = _base64url_decode(parts[2])
+    except AgentProtocolError as exc:
+        raise AgentProtocolError("invalid_token", str(exc)) from exc
     signing_input = f"{parts[0]}.{parts[1]}".encode()
     if "crit" in header:
-        raise AgentProtocolError("invalid_jwt_claim", "unsupported crit header")
-    if any(type(claims.get(name)) is not int for name in ("iat", "exp")):
-        raise AgentProtocolError("invalid_jwt_claim", "iat and exp must be integers")
+        raise AgentProtocolError("invalid_token", "unsupported crit header")
+    if any(type(claims.get(name)) is not int or abs(claims[name]) > MAX_SAFE_NONCE for name in ("iat", "exp")):
+        raise AgentProtocolError("invalid_token", "iat and exp must be integers")
 
     if header.get("alg") != "EdDSA":
-        raise AgentProtocolError("invalid_jwt_claim", "alg must be EdDSA")
+        raise AgentProtocolError("invalid_token", "alg must be EdDSA")
     if header.get("typ") != "JWT":
-        raise AgentProtocolError("invalid_jwt_claim", "typ must be JWT")
+        raise AgentProtocolError("invalid_token", "typ must be JWT")
     if header.get("kid") != claims.get("iss") or claims.get("iss") != claims.get("sub"):
-        raise AgentProtocolError("invalid_jwt_claim", "kid, iss, and sub must identify the same Agent ID")
+        raise AgentProtocolError("invalid_token", "kid, iss, and sub must identify the same Agent ID")
 
-    if not verify_ed25519_strict(signing_input, signature, public_key_bytes(header["kid"])):
-        raise AgentProtocolError("invalid_signature", "JWT signature verification failed")
+    try:
+        public_key = public_key_bytes(header["kid"])
+    except AgentProtocolError as exc:
+        raise AgentProtocolError("invalid_token", str(exc)) from exc
+    if not verify_ed25519_strict(signing_input, signature, public_key):
+        raise AgentProtocolError("invalid_token", "JWT signature verification failed")
 
     if claims.get("aud") != audience:
-        raise AgentProtocolError("invalid_jwt_claim", "aud mismatch")
+        raise AgentProtocolError("invalid_token", "aud mismatch")
+
+    if type(max_ttl_secs) is not int or max_ttl_secs < 1 or max_ttl_secs > MAX_SAFE_NONCE:
+        raise AgentProtocolError("invalid_token", "invalid max_ttl_secs")
+    if type(max_clock_skew_secs) is not int or max_clock_skew_secs < 0 or max_clock_skew_secs > MAX_SAFE_NONCE:
+        raise AgentProtocolError("invalid_token", "invalid max_clock_skew_secs")
 
     now = now_secs if now_secs is not None else unix_secs()
     if claims["exp"] <= claims["iat"]:
-        raise AgentProtocolError("invalid_jwt_claim", "exp must be greater than iat")
-    if claims["iat"] > now or claims["exp"] <= now:
-        raise AgentProtocolError("invalid_jwt_claim", "iat/exp outside valid time window")
+        raise AgentProtocolError("invalid_token", "exp must be greater than iat")
+    if claims["iat"] > now + max_clock_skew_secs or claims["exp"] <= now:
+        raise AgentProtocolError("invalid_token", "iat/exp outside valid time window")
     if claims["exp"] - claims["iat"] > max_ttl_secs:
-        raise AgentProtocolError("invalid_jwt_claim", "JWT ttl exceeds maximum")
+        raise AgentProtocolError("invalid_token", "JWT ttl exceeds maximum")
     return claims
 
 
@@ -716,9 +740,9 @@ def _jwt_segment(value: str) -> dict[str, Any]:
     try:
         parsed = parse_strict_json(_base64url_decode(value).decode("utf-8"))
     except (AgentProtocolError, UnicodeDecodeError) as exc:
-        raise AgentProtocolError("invalid_jwt", "JWT segment is not strict JSON") from exc
+        raise AgentProtocolError("invalid_token", "JWT segment is not strict JSON") from exc
     if not isinstance(parsed, dict):
-        raise AgentProtocolError("invalid_jwt", "JWT segment must be a JSON object")
+        raise AgentProtocolError("invalid_token", "JWT segment must be a JSON object")
     return parsed
 
 

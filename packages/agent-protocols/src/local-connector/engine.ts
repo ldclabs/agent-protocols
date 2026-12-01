@@ -13,6 +13,7 @@ import {
   verifyPackDigest,
   verifyArchiveRecords,
   type ArchiveManifest,
+  type Pack,
   type PackDocument,
   AgentStatus,
   AgentStatusInput,
@@ -26,6 +27,7 @@ import {
   RoomPolicy,
   RoomResponse,
   ServerRecord,
+  TypeRegistry,
   Visibility,
   canJoinDirectly,
   discourseEvent,
@@ -877,6 +879,17 @@ export class LocalConnector {
     }
     entry.host = normalized;
     entry.room = room;
+    if ((entry.room.types ?? []).length === 0 && entry.room.envelope?.event.payload.types) {
+      const packs = this.bundledPacks();
+      const available = entry.room.envelope.event.payload.types.filter(
+        (decl) => !("pack" in decl && decl.pack !== undefined) || decl.pack in packs,
+      );
+      try {
+        entry.room.types = TypeRegistry.fromDeclarations(available, packs).definitions();
+      } catch {
+        // Invalid declarations will be rejected during record verification/projection.
+      }
+    }
     materializeCreator(entry);
   }
 
@@ -907,7 +920,37 @@ export class LocalConnector {
     this.applyRecordTo(key, record);
   }
 
-  private applyRecordTo(key: RoomKey, record: ArchiveRecord): void {
+  private bundledPacks(): Record<string, Pack> {
+    return packMap(CONNECTOR_CATALOG.packs as PackDocument);
+  }
+
+  private async packsForRecords(
+    records: ArchiveRecord[],
+  ): Promise<Record<string, Pack>> {
+    const packs = this.bundledPacks();
+    for (const [url, digest] of referencedPacks(records)) {
+      if (!this.isAllowedOrigin(url)) continue;
+      const bytes = new Uint8Array(
+        await (await this.connectorResponse(url)).arrayBuffer(),
+      );
+      verifyPackDigest(bytes, digest);
+      const document = readPackDocument(bytes);
+      const pack = document.packs.find((p) => p.id === url);
+      if (!pack)
+        throw protocolError(
+          "pack_unavailable",
+          "external pack identity mismatch",
+        );
+      packs[url] = pack;
+    }
+    return packs;
+  }
+
+  private applyRecordTo(
+    key: RoomKey,
+    record: ArchiveRecord,
+    packs: Record<string, Pack> = this.bundledPacks(),
+  ): void {
     if (!isRedactedRecord(record)) {
       validateDiscourseEnvelope(record.envelope);
       validateRoomPath(record.envelope, record.room_id);
@@ -925,7 +968,7 @@ export class LocalConnector {
 
     const item = timelineItemFromRecord(record, room.room.types ?? []);
     const newInbox: InboxItem[] = [];
-    applyRecordProjection(room, record, item, activeAgent, newInbox);
+    applyRecordProjection(room, record, item, activeAgent, newInbox, packs);
 
     let clearedStatus: AgentId | undefined;
     if (
@@ -1655,8 +1698,13 @@ export class LocalConnector {
         cursor,
         jwt,
       });
+      const packs = await this.packsForRecords(response.result);
       for (const record of response.result)
-        this.applyHostRecord(key.host, record);
+        this.applyRecordTo(
+          { host: normalizeHost(key.host), roomId: record.room_id },
+          record,
+          packs,
+        );
       cursor = response.next_cursor;
       if (cursor === undefined) break;
     }
@@ -2552,7 +2600,14 @@ export class LocalConnector {
   ): Promise<void> {
     const room = this.localRoom(key);
     if (record.seq > room.syncedSeq + 1) await this.syncRoom(key);
-    else this.applyHostRecord(key.host, record);
+    else {
+      const packs = await this.packsForRecords([record]);
+      this.applyRecordTo(
+        { host: normalizeHost(key.host), roomId: record.room_id },
+        record,
+        packs,
+      );
+    }
   }
 
   /** Seq of the latest head-advancing record before `seq`, or 0. */
@@ -3928,6 +3983,15 @@ export class LocalConnector {
   private requireAllowedHost(host: string): void {
     const record = this.state.hosts.get(normalizeHost(host));
     if (!record || !record.allowed) throw permissionDenied();
+  }
+
+  private isAllowedOrigin(url: string): boolean {
+    try {
+      this.requireAllowedOrigin(url);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   /**

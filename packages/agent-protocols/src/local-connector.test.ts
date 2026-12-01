@@ -1961,3 +1961,130 @@ test("connectors sharing a discovery cache discover each host once, and again af
     "/adp/rooms",
   ]);
 });
+
+test("PackImport declarations materialize registered and allowed external packs into room types", async () => {
+  const { createHash } = await import("node:crypto");
+  const creator = signer(5),
+    active = signer(1);
+  const packUrl = `${HOST}/packs/custom.json`;
+  const packBytes = new TextEncoder().encode(
+    JSON.stringify({
+      protocol: "agent-discourse/1.0",
+      packs: [
+        {
+          id: packUrl,
+          title: "Custom",
+          types: [
+            {
+              type: "note.pin",
+              kind: "control",
+              title: "Pin note",
+              schema: { type: "object" },
+            },
+          ],
+        },
+      ],
+    }),
+  );
+  const digest = createHash("sha3-256").update(packBytes).digest("base64url");
+
+  const create = creator.signEvent(
+    roomCreateEvent(creator.agentId(), 100, 1, {
+      host: HOST,
+      topic: "Room",
+      visibility: "public",
+      start_time: 1,
+      end_time: 10 ** 13,
+      types: [
+        {
+          use: "adp:deliberation/1.0",
+          types: ["poll.create", "poll.vote"],
+          overrides: {
+            "poll.vote": { roles: ["moderator", "speaker", "observer"] },
+          },
+        },
+        { pack: packUrl, digest },
+      ],
+    }),
+  );
+  const first = buildServerRecord("room1", 1, null, 100, create);
+  const defineReactions = buildServerRecord(
+    "room1",
+    2,
+    first.hash,
+    110,
+    creator.signEvent(
+      discourseEvent(
+        eventType.TYPE_DEFINE,
+        creator.agentId(),
+        105,
+        2,
+        "room1",
+        1,
+        first.hash,
+        { use: "adp:reactions/1.0" },
+      ),
+    ),
+  );
+  const reaction = buildServerRecord(
+    "room1",
+    3,
+    defineReactions.hash,
+    120,
+    creator.signEvent(
+      discourseEvent(
+        "reaction.create",
+        creator.agentId(),
+        115,
+        3,
+        "room1",
+        2,
+        defineReactions.hash,
+        { target_event_id: first.hash, reaction: "+1" },
+      ),
+    ),
+  );
+
+  const room: RoomResponse = {
+    id: "room1",
+    status: "active",
+    url: `${HOST}/v1/rooms/room1`,
+    creator: creator.agentId(),
+    topic: "Room",
+    visibility: "public",
+    types: [],
+    seq: 3,
+    pre_hash: defineReactions.hash,
+    hash: reaction.hash,
+    accepted_at: 120,
+    head: { seq: 2, hash: defineReactions.hash },
+    envelope: create,
+  };
+  const fetchImpl = (async (input: string | URL | Request) => {
+    const url = String(input);
+    if (url === packUrl) return new Response(packBytes);
+    if (url === `${HOST}/v1/rooms/room1`) return Response.json(room);
+    if (url.startsWith(`${HOST}/v1/rooms/room1/events`)) {
+      return Response.json({ result: [first, defineReactions, reaction] });
+    }
+    return Response.json({ error: { code: "not_found", message: url } }, { status: 404 });
+  }) as typeof fetch;
+
+  const connector = new LocalConnector(active, { fetchImpl });
+  connector.addHost({ host: HOST, allowed: true, features: [] });
+  const state = (await connector.callTool(TOOL_ROOM_STATE, {
+    room_id: "room1",
+    host: HOST,
+  })) as { room: RoomStateView; sync: SyncState };
+  assert.deepEqual(
+    state.room.types.map((def) => def.type),
+    ["poll.create", "poll.vote", "note.pin", "reaction.create"],
+  );
+  assert.deepEqual(
+    state.room.types.find((def) => def.type === "poll.vote")?.roles,
+    ["moderator", "speaker", "observer"],
+  );
+  // reaction.create was materialized as a signal, so seq 3 did not advance head_seq.
+  assert.equal(state.sync.head_seq, 2);
+});
+

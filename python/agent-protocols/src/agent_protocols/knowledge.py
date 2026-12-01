@@ -378,8 +378,8 @@ def validate_knowledge_discovery(value: Any, origin: str) -> None:
         if value['service'] != origin:
             fail('invalid_discovery', 'discovery served by wrong origin')
         for endpoint in value.get('endpoints', {}).values():
-            if _knowledge_origin(endpoint) != origin:
-                fail('invalid_discovery', 'cross-origin endpoint')
+            if not isinstance(endpoint, str) or '?' in endpoint or '#' in endpoint or _knowledge_origin(endpoint) != origin:
+                fail('invalid_discovery', 'cross-origin or query/fragment endpoint')
         for peer in value.get('peers', []):
             validate_origin(peer)
             if peer == origin:

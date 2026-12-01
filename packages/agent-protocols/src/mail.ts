@@ -1092,9 +1092,10 @@ export interface MailRelayOptions {
   clock?: () => number;
   /** Service-wide Identity nonce cache for card publishes; packets are not live writes. */
   nonceStore?: NonceStore;
-  /** Per-mailbox limits on retained packets. */
+  /** Per-mailbox limits on retained packets and acceptance tombstones. */
   maxPackets?: number;
   maxBytes?: number;
+  maxTombstones?: number;
   snapshot?: MailRelaySnapshot;
 }
 /**
@@ -1108,6 +1109,7 @@ export class MailRelayStore {
   private readonly clock: () => number;
   private readonly maxPackets: number;
   private readonly maxBytes: number;
+  private readonly maxTombstones: number;
   constructor(
     readonly origin: string,
     options: MailRelayOptions = {},
@@ -1117,11 +1119,14 @@ export class MailRelayStore {
     this.clock = options.clock ?? Date.now;
     this.maxPackets = options.maxPackets ?? 10000;
     this.maxBytes = options.maxBytes ?? 64 * MAIL_MAX_PACKET_BYTES;
+    this.maxTombstones = options.maxTombstones ?? this.maxPackets * 10;
     requireMail(
       Number.isSafeInteger(this.maxPackets) &&
         this.maxPackets > 0 &&
         Number.isSafeInteger(this.maxBytes) &&
-        this.maxBytes > 0,
+        this.maxBytes > 0 &&
+        Number.isSafeInteger(this.maxTombstones) &&
+        this.maxTombstones > 0,
       "invalid_request",
       "invalid quota",
     );
@@ -1141,7 +1146,7 @@ export class MailRelayStore {
           tombstones: new Map(),
           blockedSenders: new Set(m.blocked_senders),
         };
-        for (const record of m.packets) {
+        for (const record of [...m.packets].sort((a, b) => a.seq - b.seq)) {
           const size = mailCanonicalBytes(record.packet).length;
           box.packets.set(record.packet_id, { record: clone(record), size });
           box.bytes += size;
@@ -1163,7 +1168,9 @@ export class MailRelayStore {
         current: clone(b.current),
         last_seq: b.lastSeq,
         blocked_senders: [...b.blockedSenders],
-        packets: [...b.packets.values()].map((p) => clone(p.record)),
+        packets: [...b.packets.values()]
+          .map((p) => clone(p.record))
+          .sort((a, b) => a.seq - b.seq),
         tombstones: [...b.tombstones].map(([packet_id, t]) => ({
           packet_id,
           ...t,
@@ -1291,8 +1298,11 @@ export class MailRelayStore {
       "packet exceeds card limit",
     );
     this.dropExpired(b, now);
+    for (const [tid, t] of b.tombstones)
+      if (now >= t.expires_at) b.tombstones.delete(tid);
     requireMail(
       b.packets.size < this.maxPackets &&
+        b.tombstones.size < this.maxTombstones &&
         b.bytes + size <= this.maxBytes &&
         b.lastSeq < Number.MAX_SAFE_INTEGER,
       "rate_limited",
@@ -1388,18 +1398,18 @@ export class MailRelayStore {
       "invalid cursor",
     );
     const after = cursor === undefined ? 0 : Number(cursor);
-    const result: MailPacketRecord[] = [];
-    for (const { record } of b.packets.values()) {
-      if (
-        record.seq <= after ||
-        now >= record.packet.event.payload.header.expires_at
+    const matching = [...b.packets.values()]
+      .map((entry) => entry.record)
+      .filter(
+        (record) =>
+          record.seq > after &&
+          now < record.packet.event.payload.header.expires_at,
       )
-        continue;
-      if (result.length === limit)
-        return { result, next_cursor: String(result.at(-1)!.seq) };
-      result.push(clone(record));
-    }
-    return { result };
+      .sort((a, b) => a.seq - b.seq);
+    const result = matching.slice(0, limit).map(clone);
+    return matching.length > limit
+      ? { result, next_cursor: String(result.at(-1)!.seq) }
+      : { result };
   }
   delete(
     mailboxId: string,

@@ -247,9 +247,12 @@ def test_future_skew_max_ttl_relay_upper_boundary():
 
 @pytest.mark.parametrize('claims', [
     {'exp': NOW//1000}, {'iat': True}, {'exp': NOW//1000 + 0.5},
-    {'iat': NOW//1000+1}, {'exp': NOW//1000+301}, {'aud': ORIGIN+'/path'},
+    {'iat': NOW//1000+61, 'exp': NOW//1000+361}, {'exp': NOW//1000+301}, {'aud': ORIGIN+'/path'},
 ])
 def test_strict_jwt_boundary_rejections(claims):
+    assert verify_mail_owner_jwt(
+        token(iat=NOW//1000+60, exp=NOW//1000+360), OWNER, ORIGIN, now_ms=NOW
+    )['iat'] == NOW//1000+60
     assert code_of(lambda: verify_mail_owner_jwt(token(**claims), OWNER, ORIGIN, now_ms=NOW)) == 'invalid_token'
 
 
@@ -356,3 +359,25 @@ def test_owner_mailbox_inventory_is_private_paginated_and_includes_closed_cards(
     assert code_of(lambda: relay.mailboxes(TOKEN, now_ms=NOW, limit=0)) == 'invalid_request'
     later = NOW + 60000
     assert len(relay.mailboxes(token(now=later), now_ms=later)['result']) == 2
+
+
+def test_relay_orders_snapshots_by_seq_and_enforces_tombstone_quota():
+    relay = MailRelayStore(ORIGIN, max_packets=2, max_tombstones=1)
+    relay.publish(ENVS['card'], now_ms=NOW)
+    first = relay.deliver(MAILBOX, packet('original'), now_ms=NOW)
+    relay.delete(MAILBOX, first['packet_id'], TOKEN, now_ms=NOW)
+    assert code_of(lambda: relay.deliver(MAILBOX, packet('reencrypted'), now_ms=NOW)) == 'rate_limited'
+
+    relay2 = MailRelayStore(ORIGIN)
+    relay2.publish(ENVS['card'], now_ms=NOW)
+    p1, p2 = packet('original'), packet('reencrypted')
+    snap = relay2.snapshot()
+    snap['mailboxes'][0]['last_seq'] = 2
+    snap['mailboxes'][0]['packets'] = [
+        {'packet_id': p2['hash'], 'packet': p2, 'accepted_at': NOW, 'seq': 2},
+        {'packet_id': p1['hash'], 'packet': p1, 'accepted_at': NOW, 'seq': 1},
+    ]
+    restored = MailRelayStore.from_snapshot(snap)
+    assert [r['seq'] for r in restored.list(MAILBOX, TOKEN, now_ms=NOW)['result']] == [1, 2]
+    assert [r['seq'] for r in restored.snapshot()['mailboxes'][0]['packets']] == [1, 2]
+

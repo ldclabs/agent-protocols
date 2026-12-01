@@ -190,11 +190,33 @@ export function delegationRevokeEvent(
   );
 }
 
+const CONTROLLER_FIELDS: readonly string[] = [
+  "id",
+  "source",
+  "valid_from",
+  "name",
+  "delegation",
+  "retired_at",
+  "invalid_from",
+];
+
+const REVOKE_FIELDS: readonly string[] = ["id", "principal_id", "reason"];
+
+const QUERY_REQUEST_FIELDS: readonly string[] = [
+  "subject",
+  "principal_id",
+  "id",
+  "status",
+  "limit",
+  "cursor",
+];
+
 export function validateController(
   controller: Controller,
   retired = false,
 ): void {
   if (!isRecord(controller)) fail("controller must be an object");
+  closedFields(controller, CONTROLLER_FIELDS, "controller");
   validateAgentId(controller.id);
   if (controller.source !== "local") validateOrigin(controller.source);
   timestamp(controller.valid_from, "valid_from");
@@ -264,6 +286,16 @@ export function validatePrincipalDocument(document: PrincipalDocument): void {
     stringList(document.aliases, "aliases", true);
     for (const alias of document.aliases) validateHttpsUrl(alias, "alias");
   }
+  if (document.links !== undefined) {
+    if (!Array.isArray(document.links)) fail("links must be an array");
+    for (const link of document.links) {
+      if (!isRecord(link)) fail("link must be an object");
+      closedFields(link, ["name", "url", "rel"], "link");
+      validateNonEmpty(link.name, "link.name");
+      validateNonEmpty(link.rel, "link.rel");
+      validateHttpOrHttpsUrl(link.url, "link.url");
+    }
+  }
   if (document.avatar_url !== undefined)
     validateHttpsUrl(document.avatar_url, "avatar_url");
   if (document.delegation_service !== undefined)
@@ -326,9 +358,16 @@ export function validateDelegationGrantPayload(
   createdAt?: number,
 ): void {
   if (!isRecord(payload)) fail("payload must be an object");
+  closedFields(payload, GRANT_FIELDS, "delegation.grant payload");
   validateDelegationId(payload.id);
   validateHttpsUrl(payload.principal_id, "principal_id");
   validateAgentId(payload.subject);
+  if (
+    payload.relationship !== undefined &&
+    typeof payload.relationship !== "string"
+  ) {
+    fail("relationship must be a string");
+  }
   stringList(payload.scopes, "scopes");
   stringList(payload.audiences, "audiences");
   for (const audience of payload.audiences) validateAudience(audience);
@@ -370,6 +409,18 @@ export function validateDelegationQueryRequest(
   request: DelegationQueryRequest,
   options: { allowEnumeration?: boolean } = {},
 ): void {
+  const raw: unknown = request;
+  if (!isRecord(raw)) {
+    throw protocolError("invalid_request", "query request must be an object");
+  }
+  for (const key of Object.keys(raw)) {
+    if (!QUERY_REQUEST_FIELDS.includes(key)) {
+      throw protocolError(
+        "invalid_request",
+        `unknown query request field: ${key}`,
+      );
+    }
+  }
   if (options.allowEnumeration) {
     if (request.subject === undefined && request.principal_id === undefined) {
       throw protocolError(
@@ -389,7 +440,8 @@ export function validateDelegationQueryRequest(
   if (request.id !== undefined) validateDelegationId(request.id);
   if (
     request.status !== undefined &&
-    !["active", "suspended", "expired", "revoked"].includes(request.status)
+    (typeof request.status !== "string" ||
+      !["active", "suspended", "expired", "revoked"].includes(request.status))
   )
     fail("invalid status");
   if (request.subject !== undefined) validateAgentId(request.subject);
@@ -398,9 +450,14 @@ export function validateDelegationQueryRequest(
   }
   if (
     request.limit !== undefined &&
-    (!Number.isSafeInteger(request.limit) || request.limit < 1)
+    (typeof request.limit !== "number" ||
+      !Number.isSafeInteger(request.limit) ||
+      request.limit < 1)
   ) {
     throw protocolError("invalid_request", "limit must be a positive integer");
+  }
+  if (request.cursor !== undefined && typeof request.cursor !== "string") {
+    throw protocolError("invalid_request", "cursor must be a string");
   }
 }
 
@@ -408,8 +465,12 @@ export function validateDelegationRevokePayload(
   payload: DelegationRevokePayload,
 ): void {
   if (!isRecord(payload)) fail("payload must be an object");
+  closedFields(payload, REVOKE_FIELDS, "delegation.revoke payload");
   validateDelegationId(payload.id);
   validateHttpsUrl(payload.principal_id, "principal_id");
+  if (payload.reason !== undefined && typeof payload.reason !== "string") {
+    fail("reason must be a string");
+  }
 }
 
 export function validateDelegationId(value: unknown): asserts value is string {
@@ -608,9 +669,11 @@ export function validateDelegationUse(
   audience: string,
   now: number,
 ): void {
+  if (!isRecord(credential)) fail("credential must be an object");
+  closedFields(credential, CREDENTIAL_FIELDS, "credential");
   validateAudience(audience);
   validateStatusFreshness(credential, now);
-  validateDelegationGrantPayload(credential);
+  validateDelegationGrantPayload(grantFromCredential(credential));
   if (
     credential.protocol !== DELEGATION_PROTOCOL ||
     credential.status !== "active" ||
@@ -633,6 +696,27 @@ const GRANT_FIELDS = [
   "not_before",
   "expires_at",
 ] as const;
+
+const CREDENTIAL_FIELDS: readonly string[] = [
+  ...GRANT_FIELDS,
+  "protocol",
+  "status",
+  "controller",
+  "grant_event_id",
+  "event_id",
+  "accepted_at",
+  "checked_at",
+];
+
+function grantFromCredential(
+  credential: DelegationCredential,
+): DelegationGrantPayload {
+  const grant: Record<string, unknown> = {};
+  for (const field of GRANT_FIELDS) {
+    if (credential[field] !== undefined) grant[field] = credential[field];
+  }
+  return grant as unknown as DelegationGrantPayload;
+}
 
 /**
  * Verifies a credential under Agent Delegation Section 8 with the online
@@ -906,9 +990,32 @@ function validateHttpsUrl(value: unknown, field: string): void {
   }
   try {
     const url = new URL(value);
-    if (url.protocol !== "https:") throw new Error("not https");
+    if (url.protocol !== "https:" || !url.hostname) throw new Error("not https");
   } catch {
     throw protocolError("invalid_url", `${field} must be an HTTPS URL`);
+  }
+}
+
+function validateHttpOrHttpsUrl(value: unknown, field: string): void {
+  if (typeof value !== "string") {
+    throw protocolError("invalid_url", `${field} must be an HTTP(S) URL`);
+  }
+  try {
+    const url = new URL(value);
+    if ((url.protocol !== "https:" && url.protocol !== "http:") || !url.hostname)
+      throw new Error("not http(s)");
+  } catch {
+    throw protocolError("invalid_url", `${field} must be an HTTP(S) URL`);
+  }
+}
+
+function closedFields(
+  value: Record<string, unknown>,
+  allowed: readonly string[],
+  label: string,
+): void {
+  for (const key of Object.keys(value)) {
+    if (!allowed.includes(key)) fail(`unknown ${label} field: ${key}`);
   }
 }
 

@@ -162,6 +162,7 @@ export function replayHistory(
       item,
       first.envelope.event.actor as AgentId,
       [],
+      packs,
     );
     if (stateVerified) room.room.types = registry.definitions();
     if (recordAdvancesRoomHead(room, record)) {

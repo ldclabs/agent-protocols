@@ -219,3 +219,42 @@ class Revision20260704IdentityTests(unittest.TestCase):
             store.check_and_update(actor, 7, 1100, 1000)
         self.assertEqual(caught.exception.code, "nonce_not_greater")
         self.assertEqual(caught.exception.data, {"max_nonce": 7})
+
+    def test_verify_request_jwt_clock_skew_invalid_token_and_128_depth(self):
+        from agent_protocols.errors import AgentProtocolError
+        from agent_protocols.identity import (
+            DEFAULT_REQUEST_JWT_SKEW_SECS,
+            AgentSigner,
+            RequestBinding,
+            create_request_jwt_claims,
+            parse_strict_json,
+            verify_request_jwt,
+        )
+
+        self.assertEqual(DEFAULT_REQUEST_JWT_SKEW_SECS, 60)
+        signer = AgentSigner.from_seed(bytes([81]) * 32)
+        binding = RequestBinding.create("https://api.example.com")
+        skewed = signer.sign_request_jwt(
+            create_request_jwt_claims(signer.agent_id(), binding, 260, 300)
+        )
+        self.assertEqual(
+            verify_request_jwt(skewed, audience=binding.audience, now_secs=200)["iat"],
+            260,
+        )
+        for kwargs in (
+            {"audience": binding.audience, "now_secs": 199},
+            {"audience": binding.audience, "now_secs": 200, "max_clock_skew_secs": 0},
+            {"audience": "https://other.example.com", "now_secs": 200},
+        ):
+            with self.assertRaises(AgentProtocolError) as exc:
+                verify_request_jwt(skewed, **kwargs)
+            self.assertEqual(exc.exception.code, "invalid_token")
+        with self.assertRaises(AgentProtocolError) as bad_tok:
+            verify_request_jwt("bad.token", audience=binding.audience, now_secs=200)
+        self.assertEqual(bad_tok.exception.code, "invalid_token")
+
+        self.assertIsInstance(parse_strict_json("[" * 127 + "0" + "]" * 127), list)
+        with self.assertRaises(AgentProtocolError) as deep:
+            parse_strict_json("[" * 128 + "0" + "]" * 128)
+        self.assertEqual(deep.exception.code, "invalid_event")
+

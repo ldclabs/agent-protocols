@@ -868,4 +868,29 @@ test("principal reads are bounded in time and size", async () => {
     () => new DelegationClient("https://al.ink/yan", declared).principal(),
     /exceeds/,
   );
+
+  // A non-authoritative copy whose canonical URL redirects to a different principal id is rejected.
+  const switched = (async (url: string | URL | Request) => {
+    const target = String(url);
+    if (target === "https://al.ink/yan") {
+      return Response.json({ id: "https://a.example/p" });
+    }
+    if (target === "https://a.example/p") {
+      return new Response(null, {
+        status: 302,
+        headers: { location: "https://b.example/p" },
+      });
+    }
+    return Response.json({
+      id: "https://b.example/p",
+      protocol: "agent-delegation/1.0",
+      updated_at: 1000,
+      controllers: [],
+    });
+  }) as typeof fetch;
+  await assert.rejects(
+    () => new DelegationClient("https://al.ink/yan", switched).principal(),
+    { code: "invalid_principal" },
+  );
 });
+

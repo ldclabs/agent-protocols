@@ -1,5 +1,7 @@
 # Repository guidance
 
+> This codebase is yours: what it's for and how it's built are your call, and you'll keep building on it.
+
 ## Agent Workflow
 
 - Work independently as the current agent. Do not spawn or delegate work to

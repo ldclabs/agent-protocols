@@ -220,6 +220,7 @@ fn request_jwts_verify_exactly_as_listed() {
         audience: text(&jwts["audience"]).to_owned(),
         now_secs: jwts["now_secs"].as_i64().unwrap(),
         max_ttl_secs: jwts["max_ttl_secs"].as_i64().unwrap(),
+        max_clock_skew_secs: DEFAULT_REQUEST_JWT_SKEW_SECS,
     };
     for case in jwts["valid"].as_array().unwrap() {
         let claims = verify_request_jwt(text(&case["token"]), &context).unwrap();

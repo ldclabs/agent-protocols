@@ -539,6 +539,12 @@ export class DelegationClient {
     if (first.document.id === first.resolvedUrl) return first.document;
     const canonical = await this.readPrincipal(first.document.id);
     validatePrincipalResolution(canonical.document, canonical.resolvedUrl);
+    if (canonical.document.id !== first.document.id) {
+      throw protocolError(
+        "invalid_principal",
+        `principal copy id ${first.document.id} resolved to ${canonical.document.id}`,
+      );
+    }
     return canonical.document;
   }
 

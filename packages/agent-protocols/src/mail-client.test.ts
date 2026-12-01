@@ -180,7 +180,20 @@ test("Mail HTTP strict UTF-8/JSON, response media/status/size guards", async () 
         mailbox,
         owner,
       ),
-    { code: "invalid_response" },
+    { code: "payload_too_large" },
+  );
+  const bodyless = response(accepted);
+  Object.defineProperty(bodyless, "body", { value: null });
+  assert.equal((await client(async () => bodyless).card(mailbox, owner)).envelope.hash, card.hash);
+  const bodylessTooLarge = response(accepted);
+  Object.defineProperty(bodylessTooLarge, "body", { value: null });
+  await assert.rejects(
+    () =>
+      client(async () => bodylessTooLarge, { maxResponseBytes: 10 }).card(
+        mailbox,
+        owner,
+      ),
+    { code: "payload_too_large" },
   );
 });
 test("Mail HTTP rejects bad owners/limits/URLs before network and honors local network policy", async () => {

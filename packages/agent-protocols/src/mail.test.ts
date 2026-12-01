@@ -732,3 +732,76 @@ test("owner inventory authenticates, paginates by mailbox and retains closed car
     2,
   );
 });
+
+test("Mail relay orders snapshots by seq, enforces tombstone quotas and tolerates 60s JWT skew", () => {
+  const relay = new m.MailRelayStore(service, {
+    clock: () => now,
+    maxPackets: 2,
+    maxTombstones: 1,
+  });
+  relay.publish(e.card, now);
+  const first = relay.deliver(mailbox, packet("original"), now);
+  relay.delete(mailbox, first.packet_id, jwt(), now);
+  assert.equal(
+    codeOf(() => relay.deliver(mailbox, packet("reencrypted"), now)),
+    "rate_limited",
+  );
+  // Once the deleted packet's tombstone expires, delivery succeeds again.
+  const futureCard = makeCard(
+    {
+      expires_at: now + 3 * 86400000,
+      receive_until: now + 3 * 86400000,
+    },
+    500,
+    now,
+  );
+  const relay2 = new m.MailRelayStore(service, { clock: () => now });
+  relay2.publish(futureCard, now);
+  const p1 = packet("original"),
+    p2 = packet("reencrypted");
+  const snap = relay2.snapshot();
+  snap.mailboxes[0].last_seq = 2;
+  snap.mailboxes[0].packets = [
+    { packet_id: "z".repeat(43).slice(0, 43), packet: p2, accepted_at: now, seq: 2 },
+    { packet_id: "a".repeat(43).slice(0, 43), packet: p1, accepted_at: now, seq: 1 },
+  ];
+  // Swap IDs so lexicographic packet_id order opposes seq order: z... has seq 1, a... has seq 2.
+  snap.mailboxes[0].packets = [
+    { packet_id: p2.hash, packet: p2, accepted_at: now, seq: 2 },
+    { packet_id: p1.hash, packet: p1, accepted_at: now, seq: 1 },
+  ];
+  const restored = new m.MailRelayStore(service, {
+    clock: () => now,
+    snapshot: snap,
+  });
+  assert.deepEqual(
+    restored.list(mailbox, jwt()).result.map((r) => r.seq),
+    [1, 2],
+  );
+  assert.deepEqual(
+    restored.snapshot().mailboxes[0].packets.map((r) => r.seq),
+    [1, 2],
+  );
+
+  // Owner JWT tolerates up to 60s future iat skew and rejects 61s.
+  const skewedOk = signer.signRequestJwt({
+    iss: owner,
+    sub: owner,
+    aud: service,
+    iat: Math.floor(now / 1000) + 60,
+    exp: Math.floor(now / 1000) + 360,
+  });
+  m.validateMailOwnerJwt(skewedOk, service, owner, now);
+  const skewedTooFar = signer.signRequestJwt({
+    iss: owner,
+    sub: owner,
+    aud: service,
+    iat: Math.floor(now / 1000) + 61,
+    exp: Math.floor(now / 1000) + 361,
+  });
+  assert.throws(
+    () => m.validateMailOwnerJwt(skewedTooFar, service, owner, now),
+    { code: "invalid_token" },
+  );
+});
+

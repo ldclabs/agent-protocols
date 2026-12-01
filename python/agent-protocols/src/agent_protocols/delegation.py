@@ -102,9 +102,18 @@ def delegation_revoke_event(
     return create_event(DELEGATION_PROTOCOL, DELEGATION_REVOKE, actor, created_at, nonce, payload)
 
 
+_CONTROLLER_FIELDS = frozenset(
+    {"id", "source", "valid_from", "name", "delegation", "retired_at", "invalid_from"}
+)
+_LINK_FIELDS = frozenset({"name", "url", "rel"})
+_REVOKE_FIELDS = frozenset({"id", "principal_id", "reason"})
+_QUERY_REQUEST_FIELDS = frozenset({"subject", "principal_id", "id", "status", "limit", "cursor"})
+
+
 def validate_controller(controller: Controller, retired: bool = False) -> None:
     if not isinstance(controller, dict):
         _fail("controller must be an object")
+    _closed_fields(controller, _CONTROLLER_FIELDS, "controller")
     validate_agent_id(controller.get("id"))
     if controller.get("source") != "local":
         validate_origin(controller.get("source"))
@@ -155,6 +164,16 @@ def validate_principal_document(document: PrincipalDocument) -> None:
         _strings(document["aliases"], "aliases", empty=True)
         for alias in document["aliases"]:
             _validate_https_url(alias, "alias")
+    if "links" in document:
+        if not isinstance(document["links"], list):
+            _fail("links must be an array")
+        for link in document["links"]:
+            if not isinstance(link, dict):
+                _fail("link must be an object")
+            _closed_fields(link, _LINK_FIELDS, "link")
+            _validate_non_empty(link.get("name"), "link.name")
+            _validate_non_empty(link.get("rel"), "link.rel")
+            _validate_http_or_https_url(link.get("url"), "link.url")
     if "avatar_url" in document:
         _validate_https_url(document["avatar_url"], "avatar_url")
     if "delegation_service" in document:
@@ -202,9 +221,12 @@ def validate_delegation_grant_payload(
 ) -> None:
     if not isinstance(payload, dict):
         _fail("payload must be an object")
+    _closed_fields(payload, _GRANT_FIELDS, "delegation.grant payload")
     validate_delegation_id(payload.get("id"))
     _validate_https_url(payload.get("principal_id"), "principal_id")
     validate_agent_id(payload.get("subject"))
+    if "relationship" in payload and not isinstance(payload["relationship"], str):
+        _fail("relationship must be a string")
     _strings(payload.get("scopes"), "scopes")
     _strings(payload.get("audiences"), "audiences")
     for audience in payload["audiences"]:
@@ -235,6 +257,11 @@ def validate_delegation_query_request(
     query, which services must authorize before answering; pass
     `allow_enumeration` when building such an authorized request. `limit`
     defaults to 20; services SHOULD cap it at 100."""
+    if not isinstance(request, dict):
+        raise AgentProtocolError("invalid_request", "query request must be an object")
+    for key in request:
+        if key not in _QUERY_REQUEST_FIELDS:
+            raise AgentProtocolError("invalid_request", f"unknown query request field: {key}")
     subject = request.get("subject")
     principal_id = request.get("principal_id")
     if allow_enumeration:
@@ -259,13 +286,18 @@ def validate_delegation_query_request(
     limit = request.get("limit")
     if limit is not None and (type(limit) is not int or limit < 1 or limit > 2**53 - 1):
         raise AgentProtocolError("invalid_request", "limit must be a positive integer")
+    if request.get("cursor") is not None and not isinstance(request["cursor"], str):
+        raise AgentProtocolError("invalid_request", "cursor must be a string")
 
 
 def validate_delegation_revoke_payload(payload: DelegationRevokePayload) -> None:
     if not isinstance(payload, dict):
         _fail("payload must be an object")
+    _closed_fields(payload, _REVOKE_FIELDS, "delegation.revoke payload")
     validate_delegation_id(payload.get("id"))
     _validate_https_url(payload.get("principal_id"), "principal_id")
+    if "reason" in payload and not isinstance(payload["reason"], str):
+        _fail("reason must be a string")
 
 
 def validate_delegation_id(value: Any) -> None:
@@ -398,9 +430,12 @@ def _validate_status_freshness(credential: DelegationCredential, now: int) -> No
 def validate_delegation_use(credential: DelegationCredential, audience: str, now: int) -> None:
     """Audience/status/time check after cryptographic and historical verification.
     Caller still authenticates subject and enforces scopes and constraints."""
+    if not isinstance(credential, dict):
+        _fail("credential must be an object")
+    _closed_fields(credential, _CREDENTIAL_FIELDS, "credential")
     validate_audience(audience)
     _validate_status_freshness(credential, now)
-    validate_delegation_grant_payload(credential)
+    validate_delegation_grant_payload({field: credential[field] for field in _GRANT_FIELDS if field in credential})
     if (credential.get("protocol") != DELEGATION_PROTOCOL or credential.get("status") != "active"
         or audience not in credential["audiences"]
         or ("not_before" in credential and now < credential["not_before"])
@@ -535,6 +570,9 @@ _GRANT_FIELDS = (
     "id", "principal_id", "subject", "relationship", "scopes", "audiences",
     "constraints", "not_before", "expires_at",
 )
+_CREDENTIAL_FIELDS = frozenset(
+    {*_GRANT_FIELDS, "protocol", "status", "controller", "grant_event_id", "event_id", "accepted_at", "checked_at"}
+)
 
 
 def audit_delegation_history(
@@ -606,6 +644,26 @@ def _validate_https_url(value: Any, field: str) -> None:
         valid = False
     if not valid:
         raise AgentProtocolError("invalid_url", f"{field} must be an HTTPS URL")
+
+
+def _validate_http_or_https_url(value: Any, field: str) -> None:
+    if not isinstance(value, str):
+        raise AgentProtocolError("invalid_url", f"{field} must be an HTTP(S) URL")
+    try:
+        parsed = urlparse(value)
+        valid = parsed.scheme in ("http", "https") and bool(parsed.hostname)
+        _ = parsed.port
+    except ValueError:
+        valid = False
+    if not valid:
+        raise AgentProtocolError("invalid_url", f"{field} must be an HTTP(S) URL")
+
+
+def _closed_fields(value: Mapping[str, Any], allowed: Iterable[str], label: str) -> None:
+    allowed_set = set(allowed)
+    for key in value:
+        if key not in allowed_set:
+            _fail(f"unknown {label} field: {key}")
 
 
 def _validate_non_empty(value: Any, field: str) -> None:

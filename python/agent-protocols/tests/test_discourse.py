@@ -413,3 +413,20 @@ def test_type_define_events_carry_a_base():
 def test_builds_sse_event_stream_url():
     assert sse_events_url(HOST, "room123") == f"{HOST}/v1/rooms/room123/events/live"
     assert sse_events_url(f"{HOST}/", "room 1") == f"{HOST}/v1/rooms/room%201/events/live"
+
+
+def test_closed_discourse_payloads_and_even_backslash_end_anchor():
+    d.validate_portable_pattern(r"^a\\$")
+    with pytest.raises(AgentProtocolError):
+        d.validate_portable_pattern(r"^a\\\$")
+    with pytest.raises(AgentProtocolError):
+        d.validate_room_create_payload(room_payload(unexpected=1))
+    with pytest.raises(AgentProtocolError):
+        d.validate_message_create_payload({"content_type": "text/plain", "content": "hi", "unexpected": 1})
+    with pytest.raises(AgentProtocolError):
+        d.validate_pack_import({"use": d.PACK_REACTIONS, "unexpected": 1})
+    with pytest.raises(AgentProtocolError):
+        d.validate_pack_import({"use": d.PACK_DELIBERATION, "overrides": {"poll.vote": {"unexpected": 1}}})
+    with pytest.raises(AgentProtocolError):
+        d.validate_pack_import({"use": d.PACK_DELIBERATION, "overrides": {"poll.vote": {"roles": []}}})
+

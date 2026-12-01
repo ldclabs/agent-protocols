@@ -780,3 +780,42 @@ test("discourse vectors: freshness classes and portable patterns", () => {
     assert.throws(() => validatePortablePattern(pattern), /not portable/, pattern);
   }
 });
+
+test("enforces closed Discourse payload shapes and even-backslash end anchors", () => {
+  validatePortablePattern("^a\\\\$");
+  assert.throws(() => validatePortablePattern("^a\\\\\\$"), /not portable/);
+  assert.throws(
+    () => validateRoomCreatePayload({ ...roomPayload(), unexpected: 1 } as never),
+    /unknown room\.create payload field/,
+  );
+  assert.throws(
+    () =>
+      discourse.validateMessageCreatePayload({
+        content_type: "text/plain",
+        content: "hi",
+        unexpected: 1,
+      } as never),
+    /unknown message\.create payload field/,
+  );
+  assert.throws(
+    () => validatePackImport({ use: packId.REACTIONS, unexpected: 1 } as never),
+    /unknown pack import field/,
+  );
+  assert.throws(
+    () =>
+      validatePackImport({
+        use: packId.DELIBERATION,
+        overrides: { "poll.vote": { unexpected: 1 } as never },
+      }),
+    /unknown type override field/,
+  );
+  assert.throws(
+    () =>
+      validatePackImport({
+        use: packId.DELIBERATION,
+        overrides: { "poll.vote": { roles: [] } },
+      }),
+    /non-empty role list/,
+  );
+});
+

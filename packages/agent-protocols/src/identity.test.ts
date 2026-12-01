@@ -721,3 +721,47 @@ test("identity vectors: submissions resolve resubmission, windows, and nonce rep
     assert.equal(outcome, step.expected, step.name);
   }
 });
+
+test("verifyRequestJwt rejects UTF-8 BOM, enforces 60s skew, and maps failures to invalid_token", async () => {
+  const { DEFAULT_REQUEST_JWT_SKEW_SECS, parseStrictJson } = await import("./identity.js");
+  assert.equal(DEFAULT_REQUEST_JWT_SKEW_SECS, 60);
+  const signer = AgentSigner.fromSeed(new Uint8Array(32).fill(81));
+  const binding = createRequestBinding("https://api.example.com");
+  const atLimit = signer.signRequestJwt(
+    createRequestJwtClaims(signer.agentId(), binding, 260, 300),
+  );
+  assert.equal(verifyRequestJwt(atLimit, { ...binding, nowSecs: 200 }).iat, 260);
+  assert.throws(
+    () => verifyRequestJwt(atLimit, { ...binding, nowSecs: 199 }),
+    { code: "invalid_token" },
+  );
+  assert.throws(
+    () => verifyRequestJwt(atLimit, { ...binding, nowSecs: 200, maxClockSkewSecs: 0 }),
+    { code: "invalid_token" },
+  );
+
+  // A UTF-8 BOM prefix in a JWT segment is not valid I-JSON and must be rejected.
+  const bomHeader = Buffer.concat([
+    Buffer.from([0xef, 0xbb, 0xbf]),
+    Buffer.from(JSON.stringify({ alg: "EdDSA", typ: "JWT", kid: signer.agentId() })),
+  ]).toString("base64url");
+  const claimsSeg = Buffer.from(
+    JSON.stringify(createRequestJwtClaims(signer.agentId(), binding, 200, 300)),
+  ).toString("base64url");
+  const keyPair = nacl.sign.keyPair.fromSeed(new Uint8Array(32).fill(81));
+  const sig = Buffer.from(
+    nacl.sign.detached(new TextEncoder().encode(`${bomHeader}.${claimsSeg}`), keyPair.secretKey),
+  ).toString("base64url");
+  assert.throws(
+    () => verifyRequestJwt(`${bomHeader}.${claimsSeg}.${sig}`, { ...binding, nowSecs: 200 }),
+    { code: "invalid_token" },
+  );
+
+  // 127 nested arrays are accepted; 128th container depth is rejected with invalid_event.
+  assert.ok(Array.isArray(parseStrictJson(`${"[".repeat(127)}0${"]".repeat(127)}`)));
+  assert.throws(
+    () => parseStrictJson(`${"[".repeat(128)}0${"]".repeat(128)}`),
+    { code: "invalid_event" },
+  );
+});
+

@@ -305,6 +305,7 @@ pub struct MailRelayStore {
     origin: String,
     max_packets: usize,
     max_bytes: usize,
+    max_tombstones: usize,
     nonces: MemoryNonceStore,
     mailboxes: BTreeMap<String, RelayMailbox>,
 }
@@ -318,15 +319,25 @@ impl MailRelayStore {
         max_packets: usize,
         max_bytes: usize,
     ) -> Result<Self> {
+        Self::with_quotas(origin, max_packets, max_bytes, max_packets.saturating_mul(10))
+    }
+    /// Per-mailbox limits on retained packets, byte volume, and acceptance tombstones.
+    pub fn with_quotas(
+        origin: impl Into<String>,
+        max_packets: usize,
+        max_bytes: usize,
+        max_tombstones: usize,
+    ) -> Result<Self> {
         let origin = origin.into();
         identity::validate_origin(&origin)?;
-        if max_packets == 0 || max_bytes == 0 {
+        if max_packets == 0 || max_bytes == 0 || max_tombstones == 0 {
             return Err(fail("invalid_request", "invalid relay quota"));
         }
         Ok(Self {
             origin,
             max_packets,
             max_bytes,
+            max_tombstones,
             nonces: MemoryNonceStore::new(),
             mailboxes: BTreeMap::new(),
         })
@@ -454,7 +465,9 @@ impl MailRelayStore {
             return Err(fail("payload_too_large", "card packet limit"));
         }
         mailbox.drop_expired(now);
+        mailbox.tombstones.retain(|_, (_, expires)| now < *expires);
         if mailbox.packets.len() >= self.max_packets
+            || mailbox.tombstones.len() >= self.max_tombstones
             || mailbox.bytes.saturating_add(size) > self.max_bytes
             || mailbox.last_seq >= identity::MAX_SAFE_NONCE
         {
@@ -612,11 +625,13 @@ impl MailRelayStore {
             .mailboxes
             .values()
             .map(|m| {
+                let mut packets: Vec<_> = m.packets.values().map(|(r, _)| r).collect();
+                packets.sort_unstable_by_key(|r| r.seq);
                 json!({
                     "current": m.current,
                     "last_seq": m.last_seq,
                     "blocked_senders":m.blocked_senders,
-                    "packets": m.packets.values().map(|(r, _)| r).collect::<Vec<_>>(),
+                    "packets": packets,
                     "tombstones": m.tombstones.iter().map(|(id, (accepted_at, expires_at))| {
                         json!({"packet_id":id,"accepted_at":accepted_at,"expires_at":expires_at})
                     }).collect::<Vec<_>>(),
@@ -627,6 +642,20 @@ impl MailRelayStore {
     }
     /// Restore trusted local state saved by `snapshot`; limits are not part of it.
     pub fn from_snapshot(value: &Value, max_packets: usize, max_bytes: usize) -> Result<Self> {
+        Self::from_snapshot_with_quotas(
+            value,
+            max_packets,
+            max_bytes,
+            max_packets.saturating_mul(10),
+        )
+    }
+    /// Restore trusted local state saved by `snapshot` with explicit packet, byte, and tombstone quotas.
+    pub fn from_snapshot_with_quotas(
+        value: &Value,
+        max_packets: usize,
+        max_bytes: usize,
+        max_tombstones: usize,
+    ) -> Result<Self> {
         #[derive(Deserialize)]
         struct Tombstone {
             packet_id: String,
@@ -645,9 +674,10 @@ impl MailRelayStore {
         let origin = value["origin"]
             .as_str()
             .ok_or_else(|| fail("invalid_request", "snapshot origin"))?;
-        let mut out = Self::with_limits(origin, max_packets, max_bytes)?;
+        let mut out = Self::with_quotas(origin, max_packets, max_bytes, max_tombstones)?;
         let saved: Vec<Saved> = serde_json::from_value(normalized(&value["mailboxes"]))?;
-        for m in saved {
+        for mut m in saved {
+            m.packets.sort_by_key(|r| r.seq);
             let mut mailbox = RelayMailbox {
                 current: m.current,
                 blocked_senders: m.blocked_senders,
@@ -692,4 +722,16 @@ mod tests {
         relay.prune(1501).unwrap();
         assert_eq!(relay.nonces.max_nonce(&actor, 1500), None);
     }
+
+    #[test]
+    fn relay_with_quotas_rejects_zero_tombstone_limit() {
+        assert_eq!(
+            MailRelayStore::with_quotas("https://relay.example", 10, 1024, 0)
+                .err()
+                .and_then(|e| e.code().map(str::to_owned))
+                .as_deref(),
+            Some("invalid_request")
+        );
+    }
 }
+

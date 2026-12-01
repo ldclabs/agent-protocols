@@ -318,6 +318,7 @@ impl LocalConnector {
         let host = normalize_host(&host.into());
         self.ensure_host(&host);
         let key = (host.clone(), room.id.clone());
+        let packs = history::bundled_packs().ok();
         let entry = self
             .state
             .rooms
@@ -325,6 +326,33 @@ impl LocalConnector {
             .or_insert_with(|| LocalRoomState::new(host.clone(), room.clone()));
         entry.host = host;
         entry.room = room;
+        if entry.room.types.is_empty() {
+            if let (Some(packs), Some(declarations)) = (
+                packs.as_ref(),
+                entry
+                    .room
+                    .envelope
+                    .as_ref()
+                    .and_then(|env| env.event.payload.types.as_ref()),
+            ) {
+                let available: Vec<_> = declarations
+                    .iter()
+                    .filter(|decl| match decl {
+                        crate::discourse::TypeDeclaration::Import(import) => import
+                            .pack
+                            .as_deref()
+                            .is_none_or(|url| packs.contains_key(url)),
+                        crate::discourse::TypeDeclaration::Def(_) => true,
+                    })
+                    .cloned()
+                    .collect();
+                if let Ok(registry) =
+                    crate::discourse::TypeRegistry::from_declarations(&available, packs)
+                {
+                    entry.room.types = registry.definitions().cloned().collect();
+                }
+            }
+        }
         materialize_creator(entry);
     }
 
@@ -372,6 +400,16 @@ impl LocalConnector {
     }
 
     fn apply_record_to(&mut self, key: &RoomKey, record: ArchiveRecord) -> Result<()> {
+        let packs = history::bundled_packs()?;
+        self.apply_record_to_with_packs(key, record, &packs)
+    }
+
+    fn apply_record_to_with_packs(
+        &mut self,
+        key: &RoomKey,
+        record: ArchiveRecord,
+        packs: &BTreeMap<String, crate::discourse::Pack>,
+    ) -> Result<()> {
         if let ArchiveRecord::Signed(signed) = &record {
             validate_discourse_envelope(&signed.envelope)?;
             validate_room_path(&signed.envelope, &signed.room_id)?;
@@ -392,7 +430,7 @@ impl LocalConnector {
             validate_record_base_precondition(room, &record)?;
 
             let item = TimelineItem::from_record(&record, &room.room.types);
-            apply_record_projection(room, &record, &item, &active_agent, &mut new_inbox)?;
+            apply_record_projection(room, &record, &item, &active_agent, packs, &mut new_inbox)?;
             if let ArchiveRecord::Signed(signed) = &record {
                 if signed.envelope.event.kind == event_type::ROOM_MEMBER_REMOVE {
                     cleared_status = serde_json::from_value::<RoomMemberRemovePayload>(
@@ -606,8 +644,10 @@ impl LocalConnector {
                     },
                 )
                 .await?;
+            let packs = self.packs_for_records(&response.result).await?;
             for record in response.result {
-                self.apply_host_record(&key.0, record)?;
+                let host_key = (normalize_host(&key.0), record.room_id().to_owned());
+                self.apply_record_to_with_packs(&host_key, record, &packs)?;
             }
             match response.next_cursor {
                 Some(next) => cursor = Some(next),
@@ -1592,7 +1632,9 @@ impl LocalConnector {
         if record.seq() > self.local_room(key)?.synced_seq + 1 {
             self.sync_room(key).await
         } else {
-            self.apply_host_record(&key.0, record)
+            let packs = self.packs_for_records(std::slice::from_ref(&record)).await?;
+            let host_key = (normalize_host(&key.0), record.room_id().to_owned());
+            self.apply_record_to_with_packs(&host_key, record, &packs)
         }
     }
 

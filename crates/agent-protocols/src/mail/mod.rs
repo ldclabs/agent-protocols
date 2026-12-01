@@ -522,6 +522,7 @@ pub(crate) fn owner_claims(
             audience: origin.into(),
             now_secs: now / 1000,
             max_ttl_secs: identity::DEFAULT_REQUEST_JWT_TTL_SECS,
+            max_clock_skew_secs: identity::DEFAULT_REQUEST_JWT_SKEW_SECS,
         },
     )
     .map_err(|e| fail("invalid_token", e.to_string()))

@@ -150,6 +150,7 @@ fn replay(
             record,
             &item,
             &first.envelope.event.actor,
+            packs,
             &mut Vec::new(),
         )?;
         if state_verified {
@@ -264,7 +265,32 @@ mod tests {
     }
 }
 
+pub(super) fn bundled_packs() -> Result<BTreeMap<String, Pack>> {
+    let registered: PackDocument = serde_json::from_value(catalog::catalog_data()["packs"].clone())?;
+    Ok(pack_map(&registered))
+}
+
 impl LocalConnector {
+    pub(super) async fn packs_for_records(
+        &self,
+        records: &[ArchiveRecord],
+    ) -> Result<BTreeMap<String, Pack>> {
+        let mut packs = bundled_packs()?;
+        for (url, digest) in referenced_packs(records)? {
+            if self.require_allowed_origin(&url).is_err() {
+                continue;
+            }
+            let bytes = self.connector_get(&url, None).await?.bytes().await?;
+            verify_pack_digest(&bytes, &digest)?;
+            let document = read_pack_document(&bytes)?;
+            let pack = document.packs.iter().find(|p| p.id == url).ok_or_else(|| {
+                SdkError::PackUnavailable("external pack identity mismatch".into())
+            })?;
+            packs.insert(url, pack.clone());
+        }
+        Ok(packs)
+    }
+
     pub(super) async fn remote_timeline(&self, input: RoomTimelineInput) -> Result<Value> {
         if input.mark_read || input.unread_only {
             return Err(SdkError::InvalidPayload(

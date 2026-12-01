@@ -19,6 +19,7 @@ pub const DEFAULT_LIVE_WRITE_WINDOW_MS: i64 = 300_000;
 /// receiver's clock stays inside the window for two windows after acceptance.
 pub const DEFAULT_NONCE_TTL_MS: i64 = 2 * DEFAULT_LIVE_WRITE_WINDOW_MS;
 pub const DEFAULT_REQUEST_JWT_TTL_SECS: i64 = 300;
+pub const DEFAULT_REQUEST_JWT_SKEW_SECS: i64 = 60;
 pub const MAX_NONCE_HEADER: &str = "Max-Seen-Nonce";
 pub const MAX_SAFE_NONCE: u64 = 0x1FFFFFFFFFFFFF;
 /// Largest jump a single `Max-Seen-Nonce` header may cause beyond
@@ -1040,6 +1041,7 @@ pub struct RequestAuthContext {
     pub audience: String,
     pub now_secs: i64,
     pub max_ttl_secs: i64,
+    pub max_clock_skew_secs: i64,
 }
 
 impl RequestAuthContext {
@@ -1049,12 +1051,15 @@ impl RequestAuthContext {
             audience: binding.audience,
             now_secs: unix_secs(),
             max_ttl_secs: DEFAULT_REQUEST_JWT_TTL_SECS,
+            max_clock_skew_secs: DEFAULT_REQUEST_JWT_SKEW_SECS,
         }
     }
 }
 
 fn jwt_segment(part: &str) -> Result<Value> {
-    let bytes = URL_SAFE_NO_PAD.decode(part)?;
+    let bytes = URL_SAFE_NO_PAD
+        .decode(part)
+        .map_err(|_| SdkError::InvalidJwt("JWT segment is not canonical base64url".into()))?;
     let text = std::str::from_utf8(&bytes)
         .map_err(|_| SdkError::InvalidJwt("JWT segment is not valid UTF-8".into()))?;
     let value = parse_strict_json(text)
@@ -1068,6 +1073,11 @@ fn jwt_segment(part: &str) -> Result<Value> {
 }
 
 pub fn verify_request_jwt(token: &str, context: &RequestAuthContext) -> Result<RequestJwtClaims> {
+    if !(0..=MAX_SAFE_NONCE as i64).contains(&context.max_clock_skew_secs) {
+        return Err(SdkError::InvalidJwt(
+            "max_clock_skew_secs must be a non-negative safe integer".into(),
+        ));
+    }
     let parts: Vec<&str> = token.split('.').collect();
     if parts.len() != 3 {
         return Err(SdkError::InvalidJwt(
@@ -1080,12 +1090,16 @@ pub fn verify_request_jwt(token: &str, context: &RequestAuthContext) -> Result<R
         return Err(SdkError::InvalidJwtClaim("crit"));
     }
     let claims_value = jwt_segment(parts[1])?;
-    let header: RequestJwtHeader = serde_json::from_value(header_value)?;
-    let claims: RequestJwtClaims = serde_json::from_value(claims_value)?;
-    let signature_bytes = URL_SAFE_NO_PAD.decode(parts[2])?;
-    let signature_bytes: [u8; 64] = signature_bytes
-        .try_into()
-        .map_err(|bytes: Vec<u8>| SdkError::InvalidSignatureLength(bytes.len()))?;
+    let header: RequestJwtHeader = serde_json::from_value(header_value)
+        .map_err(|err| SdkError::InvalidJwt(format!("invalid JWT header: {err}")))?;
+    let claims: RequestJwtClaims = serde_json::from_value(claims_value)
+        .map_err(|err| SdkError::InvalidJwt(format!("invalid JWT claims: {err}")))?;
+    let signature_bytes = URL_SAFE_NO_PAD
+        .decode(parts[2])
+        .map_err(|_| SdkError::InvalidJwt("invalid JWT signature encoding".into()))?;
+    let signature_bytes: [u8; 64] = signature_bytes.try_into().map_err(|bytes: Vec<u8>| {
+        SdkError::InvalidJwt(format!("invalid JWT signature length: {}", bytes.len()))
+    })?;
     let signature = Signature::from_bytes(&signature_bytes);
     let signing_input = format!("{}.{}", parts[0], parts[1]);
 
@@ -1099,11 +1113,16 @@ pub fn verify_request_jwt(token: &str, context: &RequestAuthContext) -> Result<R
         return Err(SdkError::InvalidJwtClaim("kid/iss/sub"));
     }
 
+    let verifying_key = header
+        .kid
+        .verifying_key()
+        .map_err(|_| SdkError::InvalidJwt("invalid JWT signing key".into()))?;
     verify_ed25519_strict(
-        &header.kid.verifying_key()?,
+        &verifying_key,
         signing_input.as_bytes(),
         &signature.to_bytes(),
-    )?;
+    )
+    .map_err(|_| SdkError::InvalidJwt("JWT signature verification failed".into()))?;
 
     if claims.aud != context.audience {
         return Err(SdkError::InvalidJwtClaim("aud"));
@@ -1111,7 +1130,9 @@ pub fn verify_request_jwt(token: &str, context: &RequestAuthContext) -> Result<R
     if claims.exp <= claims.iat {
         return Err(SdkError::InvalidJwtClaim("exp/iat"));
     }
-    if claims.iat > context.now_secs || claims.exp <= context.now_secs {
+    if claims.iat > context.now_secs.saturating_add(context.max_clock_skew_secs)
+        || claims.exp <= context.now_secs
+    {
         return Err(SdkError::InvalidJwtClaim("iat/exp"));
     }
     if claims.exp - claims.iat > context.max_ttl_secs {
@@ -1460,6 +1481,7 @@ mod tests {
             audience: "https://api.example.com".to_owned(),
             now_secs: 120,
             max_ttl_secs: 300,
+            max_clock_skew_secs: DEFAULT_REQUEST_JWT_SKEW_SECS,
         };
         let verified = verify_request_jwt(&token, &context).unwrap();
 
@@ -1480,6 +1502,7 @@ mod tests {
             audience: "https://api.example.com".to_owned(),
             now_secs: 100,
             max_ttl_secs: 300,
+            max_clock_skew_secs: DEFAULT_REQUEST_JWT_SKEW_SECS,
         };
 
         assert!(matches!(
@@ -1710,6 +1733,7 @@ mod tests {
         let context = RequestAuthContext::new("https://api.example.com");
         assert_eq!(context.audience, "https://api.example.com");
         assert_eq!(context.max_ttl_secs, DEFAULT_REQUEST_JWT_TTL_SECS);
+        assert_eq!(context.max_clock_skew_secs, DEFAULT_REQUEST_JWT_SKEW_SECS);
         assert_eq!(context.now_secs, unix_secs());
         assert!(unix_ms() >= context.now_secs * 1000);
     }
@@ -1730,6 +1754,7 @@ mod tests {
             audience: "https://api.example.com".to_owned(),
             now_secs: 200,
             max_ttl_secs: 300,
+            max_clock_skew_secs: DEFAULT_REQUEST_JWT_SKEW_SECS,
         };
         let valid_claims = json!({
             "iss": agent_id,
@@ -1743,24 +1768,35 @@ mod tests {
             verify_request_jwt("only.two", &context),
             Err(SdkError::InvalidJwt(_))
         ));
-        assert!(verify_request_jwt("%.e30.AAAA", &context).is_err());
+        assert_eq!(
+            verify_request_jwt("%.e30.AAAA", &context).unwrap_err().code(),
+            Some("invalid_token")
+        );
         let invalid_header = format!(
             "{}.{}.{}",
             URL_SAFE_NO_PAD.encode(b"not-json"),
             URL_SAFE_NO_PAD.encode(serde_json::to_vec(&valid_claims).unwrap()),
             URL_SAFE_NO_PAD.encode([0_u8; 64])
         );
-        assert!(verify_request_jwt(&invalid_header, &context).is_err());
+        assert_eq!(
+            verify_request_jwt(&invalid_header, &context).unwrap_err().code(),
+            Some("invalid_token")
+        );
         let header = URL_SAFE_NO_PAD.encode(
             serde_json::to_vec(&json!({"alg": "EdDSA", "typ": "JWT", "kid": agent_id})).unwrap(),
         );
         let claims = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&valid_claims).unwrap());
-        assert!(verify_request_jwt(&format!("{header}.%.AAAA"), &context).is_err());
-        assert!(verify_request_jwt(&format!("{header}.{claims}.%"), &context).is_err());
-        assert!(matches!(
-            verify_request_jwt(&format!("{header}.{claims}.AAAA"), &context),
-            Err(SdkError::InvalidSignatureLength(_))
-        ));
+        assert_eq!(
+            verify_request_jwt(&format!("{header}.%.AAAA"), &context).unwrap_err().code(),
+            Some("invalid_token")
+        );
+        assert_eq!(
+            verify_request_jwt(&format!("{header}.{claims}.%"), &context).unwrap_err().code(),
+            Some("invalid_token")
+        );
+        let short_sig_err = verify_request_jwt(&format!("{header}.{claims}.AAAA"), &context).unwrap_err();
+        assert!(matches!(short_sig_err, SdkError::InvalidJwt(_)));
+        assert_eq!(short_sig_err.code(), Some("invalid_token"));
         assert!(verify_request_jwt(
             &format!("{header}.{claims}.{}", URL_SAFE_NO_PAD.encode([0_u8; 64])),
             &context
@@ -1888,6 +1924,7 @@ mod tests {
             audience: "https://other.example.com".to_owned(),
             now_secs: 200,
             max_ttl_secs: 300,
+            max_clock_skew_secs: DEFAULT_REQUEST_JWT_SKEW_SECS,
         };
         assert!(matches!(
             verify_request_jwt(&wrong_audience, &context),
@@ -1906,6 +1943,7 @@ mod tests {
             audience: "https://api.example.com".to_owned(),
             now_secs: 5000,
             max_ttl_secs: 300,
+            max_clock_skew_secs: DEFAULT_REQUEST_JWT_SKEW_SECS,
         };
         assert!(matches!(
             verify_request_jwt(&expired, &later),
@@ -1916,11 +1954,53 @@ mod tests {
             audience: "https://api.example.com".to_owned(),
             now_secs: 1300,
             max_ttl_secs: 300,
+            max_clock_skew_secs: DEFAULT_REQUEST_JWT_SKEW_SECS,
         };
         assert!(matches!(
             verify_request_jwt(&expired, &at_expiry),
             Err(SdkError::InvalidJwtClaim("iat/exp"))
         ));
+
+        // Small future clock skew on iat is tolerated within max_clock_skew_secs.
+        let skewed = signer
+            .sign_request_jwt(&RequestJwtClaims::new(
+                signer.agent_id(),
+                RequestBinding::new("https://api.example.com"),
+                260,
+                300,
+            ))
+            .unwrap();
+        let skew_ctx = RequestAuthContext {
+            audience: "https://api.example.com".to_owned(),
+            now_secs: 200,
+            max_ttl_secs: 300,
+            max_clock_skew_secs: 60,
+        };
+        verify_request_jwt(&skewed, &skew_ctx).unwrap();
+        assert_eq!(
+            verify_request_jwt(
+                &skewed,
+                &RequestAuthContext {
+                    now_secs: 199,
+                    ..skew_ctx.clone()
+                },
+            )
+            .unwrap_err()
+            .code(),
+            Some("invalid_token")
+        );
+        assert_eq!(
+            verify_request_jwt(
+                &skewed,
+                &RequestAuthContext {
+                    max_clock_skew_secs: 0,
+                    ..skew_ctx
+                },
+            )
+            .unwrap_err()
+            .code(),
+            Some("invalid_token")
+        );
 
         // Duplicate keys in JWT header/claims and unsupported crit headers are rejected.
         let dup_header = URL_SAFE_NO_PAD.encode(format!(
@@ -1946,6 +2026,7 @@ mod tests {
             audience: "https://api.example.com".to_owned(),
             now_secs: 200,
             max_ttl_secs: 300,
+            max_clock_skew_secs: DEFAULT_REQUEST_JWT_SKEW_SECS,
         };
         assert!(
             verify_request_jwt(&format!("{dup_header}.{ok_claims}.{dup_sig}"), &ok_ctx).is_err()
@@ -1978,10 +2059,19 @@ mod tests {
             audience: "https://api.example.com".to_owned(),
             now_secs: 200,
             max_ttl_secs: 300,
+            max_clock_skew_secs: DEFAULT_REQUEST_JWT_SKEW_SECS,
         };
         assert!(matches!(
             verify_request_jwt(&long_ttl, &strict),
             Err(SdkError::InvalidJwtClaim("ttl"))
         ));
+    }
+
+    #[test]
+    fn parse_strict_json_enforces_128_level_nesting_ceiling() {
+        let ok = format!("{}0{}", "[".repeat(127), "]".repeat(127));
+        parse_strict_json(&ok).unwrap();
+        let deep = format!("{}0{}", "[".repeat(128), "]".repeat(128));
+        assert_eq!(parse_strict_json(&deep).unwrap_err().code(), Some("invalid_event"));
     }
 }

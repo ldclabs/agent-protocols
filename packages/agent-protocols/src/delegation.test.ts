@@ -222,3 +222,88 @@ test("principal documents bind controllers only when read at their own id", () =
   assert.equal(isPrincipalAlias(document, "https://impostor.example.com/yan"), false);
   assert.equal(isPrincipalAlias({ id: "https://x.example.com", protocol: DELEGATION_PROTOCOL, updated_at: 0, controllers: [] }, "https://x.example.com"), false);
 });
+
+test("enforces closed delegation shapes and PrincipalDocument.links while keeping PrincipalDocument open", async () => {
+  const { validateDelegationRevokePayload, validateDelegationUse } = await import("./delegation.js");
+  const controller = AgentSigner.fromSeed(new Uint8Array(32).fill(49));
+  const subject = AgentSigner.fromSeed(new Uint8Array(32).fill(50)).agentId();
+  const baseDoc = {
+    id: "https://api.al.ink/d9c6a99cne5g00a6scn0",
+    protocol: DELEGATION_PROTOCOL,
+    updated_at: 1000,
+    controllers: [{ id: controller.agentId(), source: "local", valid_from: 0 }],
+    links: [{ name: "Site", url: "https://al.ink", rel: "me" }],
+    custom_extension: { ok: true },
+  };
+  validatePrincipalDocument(baseDoc as never);
+  assert.throws(
+    () =>
+      validatePrincipalDocument({
+        ...baseDoc,
+        links: [{ name: "Site", url: "https://al.ink", rel: "me", extra: 1 }],
+      } as never),
+    /unknown link field/,
+  );
+  assert.throws(
+    () =>
+      validatePrincipalDocument({
+        ...baseDoc,
+        links: [{ name: "Site", url: "javascript:alert(1)", rel: "me" }],
+      }),
+    /HTTP\(S\) URL/,
+  );
+  assert.throws(
+    () =>
+      validatePrincipalDocument({
+        ...baseDoc,
+        controllers: [{ id: controller.agentId(), source: "local", valid_from: 0, extra: 1 } as never],
+      }),
+    /unknown controller field/,
+  );
+  assert.throws(
+    () =>
+      validateDelegationGrantPayload({
+        id: "del_1",
+        principal_id: baseDoc.id,
+        subject,
+        scopes: ["s"],
+        audiences: ["https://dmsg.net"],
+        extra: 1,
+      } as never),
+    /unknown delegation\.grant payload field/,
+  );
+  assert.throws(
+    () =>
+      validateDelegationRevokePayload({
+        id: "del_1",
+        principal_id: baseDoc.id,
+        extra: 1,
+      } as never),
+    /unknown delegation\.revoke payload field/,
+  );
+  assert.throws(
+    () =>
+      validateDelegationQueryRequest({
+        subject,
+        principal_id: baseDoc.id,
+        extra: 1,
+      } as never),
+    { code: "invalid_request" },
+  );
+  const grant = controller.signEvent(
+    delegationGrantEvent(controller.agentId(), 100, 1, {
+      id: "del_1",
+      principal_id: baseDoc.id,
+      subject,
+      scopes: ["s"],
+      audiences: ["https://dmsg.net"],
+    }),
+  );
+  const credential = materializeDelegationCredential(grant, { acceptedAt: 100 });
+  validateDelegationUse(credential, "https://dmsg.net", 200);
+  assert.throws(
+    () => validateDelegationUse({ ...credential, extra: 1 } as never, "https://dmsg.net", 200),
+    /unknown credential field/,
+  );
+});
+

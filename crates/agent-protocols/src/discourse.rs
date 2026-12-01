@@ -288,6 +288,7 @@ pub enum JoinDecision {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct RoomCreatePayload {
     /// Origin of the host API the room is created on; binds the event to one host.
     pub host: String,
@@ -398,6 +399,7 @@ impl RoomUpdatePayload {
 
 /// Payload of `room.member.remove`: removal and optional ban.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct RoomMemberRemovePayload {
     pub member: AgentId,
     /// Defaults to `false`. `true` additionally bans the agent from the room.
@@ -463,6 +465,7 @@ impl TypeDef {
 
 /// Per-type adjustments applied when importing a pack.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct TypeOverride {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub roles: Option<Vec<Role>>,
@@ -478,6 +481,7 @@ pub struct TypeOverride {
 
 /// Imports a registered pack (`use`) or an external pack (`pack` + `digest`).
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct PackImport {
     #[serde(rename = "use", default, skip_serializing_if = "Option::is_none")]
     pub use_pack: Option<String>,
@@ -636,6 +640,7 @@ impl From<RedactedServerRecord> for ArchiveRecord {
 pub type RoomEventsResponse = ListResponse<ArchiveRecord>;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct ServerRecordHashPayload {
     pub room_id: String,
     pub seq: u64,
@@ -687,6 +692,7 @@ pub struct RoomResponse {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct RoomHead {
     pub seq: u64,
     pub hash: String,
@@ -727,6 +733,7 @@ impl RoomJoinRequestPayload {
 
 /// The join request resource: the signed request plus review state.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct RoomJoinRequest {
     /// Event ID of the signed request.
     pub id: String,
@@ -820,6 +827,7 @@ pub struct RoomJoinReviewPayload {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct RoleUpdatePayload {
     pub member: AgentId,
     pub role: Role,
@@ -831,6 +839,7 @@ pub struct RoleUpdatePayload {
 
 /// Shared payload of `room.leave`, `room.close`, and `room.cancel`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct ReasonPayload {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
@@ -845,6 +854,7 @@ pub type RoomClosePayload = ReasonPayload;
 pub type RoomCancelPayload = ReasonPayload;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct MessageCreatePayload {
     pub content_type: String,
     /// A JSON string, or a JSON object for a JSON media type.
@@ -1205,6 +1215,16 @@ pub fn validate_pack_import(import: &PackImport) -> Result<()> {
             ));
         }
     }
+    if let Some(overrides) = &import.overrides {
+        for over in overrides.values() {
+            if matches!(&over.roles, Some(roles) if roles.is_empty()) {
+                return Err(invalid_event("type override roles must not be empty"));
+            }
+            if matches!(over.rate_hint, Some(0)) || matches!(over.max_payload_hint, Some(0)) {
+                return Err(invalid_event("type override hints must be positive"));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1340,8 +1360,11 @@ pub fn validate_portable_pattern(pattern: &str) -> Result<()> {
     let reject =
         |reason: &str| invalid_schema(format!("pattern {pattern:?} is not portable: {reason}"));
     let mut body = pattern.strip_prefix('^').unwrap_or(pattern);
-    if body.ends_with('$') && !body.ends_with("\\$") {
-        body = &body[..body.len() - 1];
+    if let Some(prefix) = body.strip_suffix('$') {
+        let slashes = prefix.chars().rev().take_while(|&c| c == '\\').count();
+        if slashes % 2 == 0 {
+            body = prefix;
+        }
     }
     let chars: Vec<char> = body.chars().collect();
     const SINGLE_ESCAPES: &str = "()*+-.?[\\]^{|}nrt";

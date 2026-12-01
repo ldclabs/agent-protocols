@@ -535,6 +535,28 @@ class DelegationResolutionRevisionTests(unittest.TestCase):
             with self.assertRaises(TimeoutError):
                 DelegationClient("https://al.ink/yan", FakeSession([Trickle(PRINCIPAL_DOCUMENT)])).principal()
 
+    def test_copy_redirecting_to_different_canonical_principal_id_is_rejected(self):
+        class Redirect(FakeResponse):
+            status_code = 302
+            def __init__(self, location):
+                super().__init__({})
+                self.headers = {"location": location}
+
+        session = FakeSession([
+            FakeResponse({"id": "https://a.example/p"}),
+            Redirect("https://b.example/p"),
+            FakeResponse({
+                "id": "https://b.example/p",
+                "protocol": "agent-delegation/1.0",
+                "updated_at": 1000,
+                "controllers": [],
+            }),
+        ])
+        with self.assertRaises(AgentProtocolError) as exc:
+            DelegationClient("https://al.ink/yan", session).principal()
+        self.assertEqual(exc.exception.code, "invalid_principal")
+
 
 if __name__ == "__main__":
     unittest.main()
+

@@ -10,9 +10,10 @@ use std::collections::BTreeMap;
 use serde_json::{json, Value};
 
 use crate::discourse::{
-    event_requires_room_head, event_type, event_type_advances_head, ArchiveRecord, JoinDecision,
-    Role, RoleUpdatePayload, RoomJoinPayload, RoomJoinReviewPayload, RoomMemberRemovePayload,
-    RoomState, RoomUpdatePayload, TypeDeclaration,
+    event_requires_room_head, event_type, event_type_advances_head, validate_room_create_payload,
+    validate_type_declaration, ArchiveRecord, JoinDecision, Pack, Role, RoleUpdatePayload,
+    RoomCreatePayload, RoomJoinPayload, RoomJoinReviewPayload, RoomMemberRemovePayload, RoomState,
+    RoomUpdatePayload, TypeDeclaration, TypeRegistry,
 };
 use crate::error::{Result, SdkError};
 use crate::identity::AgentId;
@@ -228,6 +229,7 @@ pub(crate) fn apply_record_projection(
     record: &ArchiveRecord,
     item: &TimelineItem,
     active_agent: &AgentId,
+    packs: &BTreeMap<String, Pack>,
     inbox: &mut Vec<InboxItem>,
 ) -> Result<()> {
     let ArchiveRecord::Signed(signed) = record else {
@@ -249,6 +251,32 @@ pub(crate) fn apply_record_projection(
         ));
     }
     match event.kind.as_str() {
+        event_type::ROOM_CREATE => {
+            let payload: RoomCreatePayload = serde_json::from_value(event.payload.clone())?;
+            validate_room_create_payload(&payload)?;
+            let declarations = payload.types.unwrap_or_default();
+            if !declarations.is_empty() {
+                let is_available = |decl: &TypeDeclaration| match decl {
+                    TypeDeclaration::Import(import) => import
+                        .pack
+                        .as_deref()
+                        .is_none_or(|url| packs.contains_key(url)),
+                    TypeDeclaration::Def(_) => true,
+                };
+                if declarations.iter().all(is_available) {
+                    room.room.types = TypeRegistry::from_declarations(&declarations, packs)?
+                        .definitions()
+                        .cloned()
+                        .collect();
+                } else if room.room.types.is_empty() {
+                    let available: Vec<_> = declarations.into_iter().filter(is_available).collect();
+                    room.room.types = TypeRegistry::from_declarations(&available, packs)?
+                        .definitions()
+                        .cloned()
+                        .collect();
+                }
+            }
+        }
         event_type::ROOM_JOIN => {
             let payload: RoomJoinPayload = serde_json::from_value(event.payload.clone())?;
             let mut joined = member(
@@ -359,11 +387,26 @@ pub(crate) fn apply_record_projection(
             ));
         }
         event_type::TYPE_DEFINE => {
-            if let Ok(TypeDeclaration::Def(def)) =
-                serde_json::from_value::<TypeDeclaration>(event.payload.clone())
-            {
-                room.room.types.retain(|existing| existing.name != def.name);
-                room.room.types.push(def);
+            let declaration: TypeDeclaration = serde_json::from_value(event.payload.clone())?;
+            validate_type_declaration(&declaration)?;
+            let available = match &declaration {
+                TypeDeclaration::Import(import) => import
+                    .pack
+                    .as_deref()
+                    .is_none_or(|url| packs.contains_key(url)),
+                TypeDeclaration::Def(_) => true,
+            };
+            if available {
+                let existing: Vec<_> = room
+                    .room
+                    .types
+                    .iter()
+                    .cloned()
+                    .map(TypeDeclaration::Def)
+                    .collect();
+                let mut registry = TypeRegistry::from_declarations(&existing, packs)?;
+                registry.apply(&declaration, packs)?;
+                room.room.types = registry.definitions().cloned().collect();
             }
             inbox.push(inbox_from_item(
                 InboxKind::RoomStateChanged,

@@ -15,6 +15,7 @@ export const DEFAULT_LIVE_WRITE_WINDOW_MS = 300_000;
  */
 export const DEFAULT_NONCE_TTL_MS = 2 * DEFAULT_LIVE_WRITE_WINDOW_MS;
 export const DEFAULT_REQUEST_JWT_TTL_SECS = 300;
+export const DEFAULT_REQUEST_JWT_SKEW_SECS = 60;
 export const MAX_NONCE_HEADER = "Max-Seen-Nonce";
 export const MAX_SAFE_NONCE = Number.MAX_SAFE_INTEGER;
 /**
@@ -163,6 +164,7 @@ export interface RequestJwtClaims {
 export interface RequestAuthContext extends RequestBinding {
   nowSecs?: number;
   maxTtlSecs?: number;
+  maxClockSkewSecs?: number;
 }
 
 export class AgentSigner {
@@ -822,7 +824,6 @@ class StrictJsonParser {
   }
 
   private parseValue(depth: number): unknown {
-    if (depth > 256) this.fail("nesting too deep");
     const ch = this.text[this.index];
     if (ch === "{") return this.parseObject(depth);
     if (ch === "[") return this.parseArray(depth);
@@ -838,6 +839,7 @@ class StrictJsonParser {
   }
 
   private parseObject(depth: number): Record<string, unknown> {
+    if (depth >= 127) this.fail("nesting too deep");
     const result: Record<string, unknown> = Object.create(null);
     const seen = new Set<string>();
     this.index += 1;
@@ -868,6 +870,7 @@ class StrictJsonParser {
   }
 
   private parseArray(depth: number): unknown[] {
+    if (depth >= 127) this.fail("nesting too deep");
     const result: unknown[] = [];
     this.index += 1;
     this.skipWhitespace();
@@ -1045,63 +1048,89 @@ export function verifyRequestJwt(
   token: string,
   context: RequestAuthContext,
 ): RequestJwtClaims {
+  if (typeof token !== "string") {
+    throw protocolError("invalid_token", "expected three compact JWS parts");
+  }
   const parts = token.split(".");
   if (parts.length !== 3) {
-    throw protocolError("invalid_jwt", "expected three compact JWS parts");
+    throw protocolError("invalid_token", "expected three compact JWS parts");
   }
 
   const header = jwtSegment(parts[0]) as unknown as RequestJwtHeader;
   const claims = jwtSegment(parts[1]) as unknown as RequestJwtClaims;
-  const signature = base64UrlDecode(parts[2]);
+  const signature = base64UrlDecodeCanonical(parts[2]);
+  if (signature === undefined) {
+    throw protocolError(
+      "invalid_token",
+      "expected canonical base64url without padding",
+    );
+  }
   const signingInput = `${parts[0]}.${parts[1]}`;
   if (Object.prototype.hasOwnProperty.call(header, "crit")) {
-    throw protocolError("invalid_jwt_claim", "unsupported crit header");
+    throw protocolError("invalid_token", "unsupported crit header");
   }
   if (!Number.isSafeInteger(claims.iat) || !Number.isSafeInteger(claims.exp)) {
-    throw protocolError("invalid_jwt_claim", "iat and exp must be integers");
+    throw protocolError("invalid_token", "iat and exp must be integers");
   }
 
   if (header.alg !== "EdDSA") {
-    throw protocolError("invalid_jwt_claim", "alg must be EdDSA");
+    throw protocolError("invalid_token", "alg must be EdDSA");
   }
   if (header.typ !== "JWT") {
-    throw protocolError("invalid_jwt_claim", "typ must be JWT");
+    throw protocolError("invalid_token", "typ must be JWT");
   }
   if (header.kid !== claims.iss || claims.iss !== claims.sub) {
     throw protocolError(
-      "invalid_jwt_claim",
+      "invalid_token",
       "kid, iss, and sub must identify the same Agent ID",
+    );
+  }
+  let publicKey: Uint8Array;
+  try {
+    publicKey = publicKeyBytes(header.kid);
+  } catch (error) {
+    throw protocolError(
+      "invalid_token",
+      error instanceof Error ? error.message : "invalid kid",
     );
   }
   if (
     !verifyEd25519Strict(
       new TextEncoder().encode(signingInput),
       signature,
-      publicKeyBytes(header.kid),
+      publicKey,
     )
   ) {
     throw protocolError(
-      "invalid_signature",
+      "invalid_token",
       "JWT signature verification failed",
     );
   }
 
   if (claims.aud !== context.audience)
-    throw protocolError("invalid_jwt_claim", "aud mismatch");
+    throw protocolError("invalid_token", "aud mismatch");
 
   const nowSecs = context.nowSecs ?? unixTimeSecs();
   const maxTtlSecs = context.maxTtlSecs ?? DEFAULT_REQUEST_JWT_TTL_SECS;
-  if (claims.exp <= claims.iat) {
-    throw protocolError("invalid_jwt_claim", "exp must be greater than iat");
+  const maxClockSkewSecs =
+    context.maxClockSkewSecs ?? DEFAULT_REQUEST_JWT_SKEW_SECS;
+  if (!Number.isSafeInteger(maxTtlSecs) || maxTtlSecs < 1) {
+    throw protocolError("invalid_token", "invalid maxTtlSecs");
   }
-  if (claims.iat > nowSecs || claims.exp <= nowSecs) {
+  if (!Number.isSafeInteger(maxClockSkewSecs) || maxClockSkewSecs < 0) {
+    throw protocolError("invalid_token", "invalid maxClockSkewSecs");
+  }
+  if (claims.exp <= claims.iat) {
+    throw protocolError("invalid_token", "exp must be greater than iat");
+  }
+  if (claims.iat > nowSecs + maxClockSkewSecs || claims.exp <= nowSecs) {
     throw protocolError(
-      "invalid_jwt_claim",
+      "invalid_token",
       "iat/exp outside valid time window",
     );
   }
   if (claims.exp - claims.iat > maxTtlSecs) {
-    throw protocolError("invalid_jwt_claim", "JWT ttl exceeds maximum");
+    throw protocolError("invalid_token", "JWT ttl exceeds maximum");
   }
 
   return claims;
@@ -1145,13 +1174,15 @@ function jwtSegment(value: string): Record<string, unknown> {
   let parsed: unknown;
   try {
     parsed = parseStrictJson(
-      new TextDecoder("utf-8", { fatal: true }).decode(base64UrlDecode(value)),
+      new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
+        base64UrlDecode(value),
+      ),
     );
   } catch {
-    throw protocolError("invalid_jwt", "JWT segment is not strict JSON");
+    throw protocolError("invalid_token", "JWT segment is not strict JSON");
   }
   if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
-    throw protocolError("invalid_jwt", "JWT segment must be a JSON object");
+    throw protocolError("invalid_token", "JWT segment must be a JSON object");
   }
   return parsed as Record<string, unknown>;
 }
