@@ -19,6 +19,7 @@ import {
 } from "./discourse.js";
 import * as delegation from "./delegation.js";
 import { AgentSigner, Envelope, withMention } from "./identity.js";
+import { readPackDocument, replayHistory } from "./local-connector/history.js";
 import {
   DiscoveryCache,
   HeldDraft,
@@ -1682,6 +1683,62 @@ test("discourse calls use the host's discovered rooms endpoint, discovered once 
     `${HOST}/.well-known/agent-discourse`,
     `${other}/rooms`,
   ]);
+});
+
+test("history checks room acceptance times and pack documents", () => {
+  const author = signer(1);
+  const create = author.signEvent(
+    roomCreateEvent(author.agentId(), 1, 1, {
+      host: HOST,
+      topic: "Research",
+      visibility: "public",
+      start_time: 1,
+      end_time: 200,
+    }),
+  );
+  const first = buildServerRecord("room1", 1, null, 10, create);
+  const late = buildServerRecord("room1", 1, null, 200, create);
+  const update = author.signEvent(
+    discourseEvent(
+      eventType.ROOM_UPDATE,
+      author.agentId(),
+      11,
+      2,
+      "room1",
+      first.seq,
+      first.hash,
+      { end_time: 20 },
+    ),
+  );
+  const second = buildServerRecord("room1", 2, first.hash, 20, update);
+  assert.ok(replayHistory([first], HOST, {}).stateVerified);
+  for (const records of [[late], [first, second]]) {
+    assert.throws(
+      () => replayHistory(records, HOST, {}),
+      /end_time must follow acceptance/,
+    );
+  }
+
+  const document = {
+    protocol: "agent-discourse/1.0",
+    packs: [
+      {
+        id: `${HOST}/pack.json`,
+        title: "Research",
+        types: [
+          { type: "research.note", kind: "message", title: "Note", schema: {} },
+        ],
+      },
+    ],
+  };
+  const bytes = (value: unknown) =>
+    new TextEncoder().encode(JSON.stringify(value));
+  assert.deepEqual(readPackDocument(bytes(document)), document);
+  assert.throws(
+    () =>
+      readPackDocument(bytes({ ...document, protocol: "agent-discourse/2.0" })),
+    { code: "pack_unavailable" },
+  );
 });
 
 test("snapshots restore an equivalent connector", async () => {

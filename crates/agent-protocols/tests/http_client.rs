@@ -281,6 +281,11 @@ fn profile_client_discovers_endpoints_and_falls_back_to_default_paths() {
     server.enqueue(200, r#"{"result":[]}"#);
     // Without a discovery document the default paths apply.
     server.enqueue(404, r#"{"error":{"code":"not_found","message":"none"}}"#);
+    server.enqueue(
+        200,
+        format!(r#"{{"protocol":"agent-profile/1.0","service":"{base}","endpoints":{{"profile_batch":"{base}/batch-only"}}}}"#),
+    );
+    server.enqueue(200, r#"{"result":[],"next_cursor":null}"#);
 
     block_on(async {
         let agent_id: AgentId = aid.parse().unwrap();
@@ -301,6 +306,11 @@ fn profile_client_discovers_endpoints_and_falls_back_to_default_paths() {
 
         let missing = ProfileClient::discover_with_client(&base, no_proxy_client()).await;
         assert_eq!(missing.profiles_url(), format!("{base}/v1/profiles"));
+
+        let batch_only = ProfileClient::discover_with_client(&base, no_proxy_client()).await;
+        assert_eq!(batch_only.profiles_url(), format!("{base}/v1/profiles"));
+        let error = batch_only.get_profiles(&[agent_id]).await.unwrap_err();
+        assert_eq!(error.code(), Some("invalid_response"));
     });
 
     let paths: Vec<String> = server
@@ -317,6 +327,8 @@ fn profile_client_discovers_endpoints_and_falls_back_to_default_paths() {
             "GET /.well-known/agent-profile".to_owned(),
             "POST /p/batch".to_owned(),
             "GET /.well-known/agent-profile".to_owned(),
+            "GET /.well-known/agent-profile".to_owned(),
+            "POST /batch-only".to_owned(),
         ]
     );
 }
@@ -405,6 +417,32 @@ fn discourse_client_discovers_rooms_and_my_rooms_endpoints() {
 }
 
 #[test]
+fn discovery_and_discourse_jwts_are_bound_to_the_configured_origin() {
+    let host = MockServer::start();
+    let other = MockServer::start();
+    let base = &host.base_url;
+    host.enqueue_with_header(302, "", "Location", &format!("{}/profile", other.base_url));
+    other.enqueue(200, format!(r#"{{"protocol":"agent-profile/1.0","service":"{base}","endpoints":{{"profiles":"{base}/p"}}}}"#));
+    host.enqueue(200, format!(r#"{{"protocol":"agent-discourse/1.0","service":"{base}","endpoints":{{"my_rooms":"{}/me"}}}}"#, other.base_url));
+    host.enqueue(200, r#"{"result":[]}"#);
+    block_on(async {
+        let profile = ProfileClient::discover_with_client(base, no_proxy_client()).await;
+        assert_eq!(profile.profiles_url(), format!("{base}/v1/profiles"));
+        let discourse = DiscourseClient::discover_with_client(base, no_proxy_client()).await;
+        discourse.my_rooms("jwt").await.unwrap();
+
+        let endpoints = [("rooms".to_owned(), format!("{}/rooms", other.base_url))].into();
+        let explicit = DiscourseClient::with_endpoints(base, no_proxy_client(), &endpoints);
+        let error = explicit.room("room1", Some("jwt")).await.unwrap_err();
+        assert!(matches!(error, SdkError::PermissionDenied));
+    });
+    let requests = host.requests();
+    assert_eq!(requests[2].path, "/v1/me/rooms");
+    assert_eq!(requests[2].authorization.as_deref(), Some("Bearer jwt"));
+    assert_eq!(other.requests().len(), 1);
+}
+
+#[test]
 fn discourse_client_round_trips_every_endpoint() {
     let server = MockServer::start();
     let record_body = server_record_body();
@@ -434,7 +472,10 @@ fn discourse_client_round_trips_every_endpoint() {
 
     server.enqueue(
         200,
-        r#"{"protocol":"agent-discourse/1.0","service":"https://api.example.com"}"#,
+        format!(
+            r#"{{"protocol":"agent-discourse/1.0","service":"{}"}}"#,
+            server.base_url
+        ),
     );
     server.enqueue(200, room_body); // create_room
     server.enqueue(200, room_body); // room
@@ -459,7 +500,7 @@ fn discourse_client_round_trips_every_endpoint() {
         let signer = AgentSigner::from_seed([3; 32]);
 
         let discovery = client.protocol().await.unwrap();
-        assert_eq!(discovery.service, "https://api.example.com");
+        assert_eq!(discovery.service, server.base_url);
 
         let create_envelope = signer
             .sign_event(room_create_event(
@@ -666,7 +707,10 @@ fn delegation_client_round_trips_every_endpoint() {
 
     server.enqueue(
         200,
-        r#"{"protocol":"agent-delegation/1.0","service":"https://api.al.ink","endpoints":{"delegations":"https://api.al.ink/v1/delegations"}}"#,
+        format!(
+            r#"{{"protocol":"agent-delegation/1.0","service":"{}"}}"#,
+            server.base_url
+        ),
     );
     server.enqueue(200, credential_body("del_1"));
     server.enqueue(200, r#"{"result":[]}"#);
@@ -836,6 +880,53 @@ fn delegation_discovery_falls_back_to_default_paths() {
     });
     assert_eq!(server.requests()[1].path, "/v1/delegations/del_1/events");
     assert_eq!(server.requests()[3].path, "/v1/delegations/del_1/events");
+}
+
+#[test]
+fn delegation_event_checks_the_returned_record_ids() {
+    let server = MockServer::start();
+    let signer = AgentSigner::from_seed([4; 32]);
+    let envelope = signer
+        .sign_event(delegation_revoke_event(
+            signer.agent_id(),
+            1,
+            1,
+            DelegationRevokePayload {
+                id: "del_1".to_owned(),
+                principal_id: "https://example.com/p".to_owned(),
+                reason: None,
+            },
+        ))
+        .unwrap();
+    let record = serde_json::json!({"envelope": envelope, "accepted_at": 2}).to_string();
+    server.enqueue(200, record.clone());
+    server.enqueue(200, record.clone());
+    server.enqueue(200, record);
+    block_on(async {
+        let client = DelegationClient::with_client(&server.base_url, no_proxy_client());
+        let id = &envelope.hash;
+        assert_eq!(
+            client
+                .delegation_event("del_1", id)
+                .await
+                .unwrap()
+                .envelope
+                .hash,
+            *id
+        );
+        let other_event = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        for (delegation_id, event_id) in [("del_1", other_event), ("del_2", id.as_str())] {
+            let error = client
+                .delegation_event(delegation_id, event_id)
+                .await
+                .unwrap_err();
+            assert_eq!(error.code(), Some("invalid_response"));
+        }
+    });
+    assert_eq!(
+        server.requests()[0].path,
+        format!("/v1/delegations/del_1/events/{}", envelope.hash)
+    );
 }
 
 #[test]

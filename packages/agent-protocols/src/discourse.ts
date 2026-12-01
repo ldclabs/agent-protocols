@@ -673,6 +673,16 @@ export function validateRoomId(roomId: unknown): asserts roomId is string {
 export function validateDiscourseEnvelope(envelope: Envelope<unknown>): void {
   verifyEnvelope(envelope);
   validateDiscourseEventFields(envelope.event);
+  const { type, payload } = envelope.event;
+  if (
+    !isBuiltinEventType(type) &&
+    (typeof payload !== "object" || payload === null || Array.isArray(payload))
+  ) {
+    throw protocolError(
+      "invalid_event",
+      "custom event payload must be an object",
+    );
+  }
 }
 
 /** Section 5 event-shape rules: closed fields, room ID, base, and mentions. */
@@ -1695,13 +1705,24 @@ export function isRedactedRecord(
  */
 export function redactServerRecord(record: ServerRecord): RedactedServerRecord {
   const type = record.envelope.event.type;
-  if (isBuiltinEventType(type) && type !== eventType.MESSAGE_CREATE) {
+  if (!isRedactableEventType(type)) {
     throw protocolError("invalid_event", `${type} records cannot be redacted`);
   }
   return {
     ...record,
     envelope: { hash: record.envelope.hash, redacted: true, type },
   };
+}
+
+function isRedactableEventType(type: unknown): boolean {
+  if (type === eventType.MESSAGE_CREATE) return true;
+  if (typeof type !== "string") return false;
+  try {
+    validateCustomEventTypeName(type);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export function verifyServerRecord(record: ArchiveRecord): void {
@@ -1720,7 +1741,7 @@ export function verifyServerRecord(record: ArchiveRecord): void {
   }
   if (isRedactedRecord(record)) {
     const type = record.envelope.type;
-    if (isBuiltinEventType(type) && type !== eventType.MESSAGE_CREATE) {
+    if (!isRedactableEventType(type)) {
       throw protocolError(
         "invalid_record_chain",
         `${type} records cannot be redacted`,

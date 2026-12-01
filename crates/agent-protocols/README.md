@@ -56,7 +56,7 @@ For a long-running service, call `store.prune(now_ms)` periodically on its `Memo
 agent-protocols = { path = "crates/agent-protocols", features = ["http-client"] }
 ```
 
-The HTTP clients keep responses typed where the protocols define stable shapes and return `serde_json::Value` for implementation-specific responses. `DelegationClient::discover` reads a delegation service's discovery document and prefers its endpoints.
+The HTTP clients keep responses typed where the protocols define stable shapes and return `serde_json::Value` for implementation-specific responses. Profile, Delegation, and Discourse discovery use valid same-origin endpoints by default and fall back to the RECOMMENDED paths. Discourse keeps request JWTs on the configured host origin. Profile batch reads reject a response carrying `next_cursor`.
 
 ADP room writes carry a signed `base_seq` / `base_hash`. Message and control writes — `message.create` and custom `message` or `control` kinds — must be based at or after the room head, the latest `genesis`, `contract`, or `control` record, so messages never conflict with each other; contract writes (`room.update`, `room.close`, `room.cancel`, `type.define`) and signal writes, including the membership events, only anchor to an accepted record. Use `event_requires_room_head` and `event_type_advances_head` to tell them apart, `validate_room_base` for the host-side base check, `discourse_event` to build them, and `room_join_request_event` for a join request, which carries `room_id` but no base. Mentions are represented by the event-level `mentions` field, not by `payload.extra`.
 
@@ -101,6 +101,8 @@ let verdict = verify_delegation_credential(
 ```
 
 `DelegationClient::principal` follows at most five HTTPS redirects, gives each request 30 seconds, and rejects a document over 1 MiB with `payload_too_large`. Principal URLs come from signed events that anyone can submit, so a delegation service must also refuse loopback, private, and other non-public destinations (Agent Identity Section 10). The SDK cannot see the address a request connects to, so use `DelegationClient::with_client` with a `reqwest::Client` built with `https_only(true)` and a DNS resolver or egress proxy that enforces this.
+
+`DelegationClient::delegation_event(id, event_id)` reads one accepted record from a service that supports Section 9.3 and checks both returned IDs. Pass the grant record and a freshly resolved principal document to `verify_delegation_credential`.
 
 Services remain responsible for fresh HTTPS resolution, live Identity timestamp and nonce checks, exact-resubmission lookups, atomic state and history storage, and current revocation or compromise reevaluation. These are SDK building blocks, not a hosted delegation service.
 

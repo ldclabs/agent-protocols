@@ -1037,7 +1037,13 @@ where
     P: Serialize,
 {
     verify_envelope(envelope)?;
-    validate_discourse_event_fields(&envelope.event)
+    validate_discourse_event_fields(&envelope.event)?;
+    if !is_builtin_event_type(&envelope.event.kind)
+        && !serde_json::to_value(&envelope.event.payload)?.is_object()
+    {
+        return Err(invalid_event("custom event payload must be an object"));
+    }
+    Ok(())
 }
 
 /// Section 5 event-shape rules: closed fields, room ID, base, and mentions.
@@ -1909,7 +1915,7 @@ pub fn build_server_record<P>(
 /// `message.create` and custom-type records may be redacted.
 pub fn redact_server_record(record: &ServerRecord) -> Result<RedactedServerRecord> {
     let kind = record.envelope.event.kind.clone();
-    if is_builtin_event_type(&kind) && kind != event_type::MESSAGE_CREATE {
+    if !is_redactable_event_type(&kind) {
         return Err(invalid_event(format!("{kind} records cannot be redacted")));
     }
     Ok(RedactedServerRecord {
@@ -1924,6 +1930,10 @@ pub fn redact_server_record(record: &ServerRecord) -> Result<RedactedServerRecor
             kind,
         },
     })
+}
+
+fn is_redactable_event_type(kind: &str) -> bool {
+    kind == event_type::MESSAGE_CREATE || validate_custom_event_type_name(kind).is_ok()
 }
 
 pub fn verify_server_record<P>(record: &ServerRecord<P>) -> Result<()>
@@ -1973,12 +1983,11 @@ pub fn verify_archive_record(record: &ArchiveRecord) -> Result<()> {
     )?;
     if let ArchiveRecord::Redacted(redacted) = record {
         let kind = redacted.envelope.kind.as_str();
-        if !redacted.envelope.redacted
-            || (is_builtin_event_type(kind) && kind != event_type::MESSAGE_CREATE)
-        {
-            return Err(SdkError::InvalidPayload(format!(
-                "{kind} records cannot be redacted"
-            )));
+        if !redacted.envelope.redacted || !is_redactable_event_type(kind) {
+            return Err(SdkError::protocol(
+                "invalid_record_chain",
+                format!("{kind} records cannot be redacted"),
+            ));
         }
     }
     Ok(())
@@ -2019,8 +2028,9 @@ fn check_link(
                 return Err(SdkError::InvalidPayload("pre_hash mismatch".to_owned()));
             }
             if accepted_at < previous_accepted_at {
-                return Err(SdkError::InvalidPayload(
-                    "accepted_at must be monotonically non-decreasing".to_owned(),
+                return Err(SdkError::protocol(
+                    "invalid_record_chain",
+                    "accepted_at must be monotonically non-decreasing",
                 ));
             }
         }
@@ -3022,15 +3032,26 @@ mod tests {
             message(&author, "room123", 1, &first.hash, 2),
         )
         .unwrap();
-        assert!(verify_server_record_chain(&[first_value.clone(), backdated]).is_err());
+        let error = verify_server_record_chain(&[first_value.clone(), backdated]).unwrap_err();
+        assert_eq!(error.code(), Some("invalid_record_chain"));
         assert!(verify_server_record_chain(std::slice::from_ref(&second)).is_err());
-        let redacted = redact_server_record(&second).unwrap();
+        let mut redacted = redact_server_record(&second).unwrap();
         assert_eq!(redacted.envelope.kind, event_type::MESSAGE_CREATE);
         verify_archive_chain(&[
             ArchiveRecord::Signed(first_value.clone()),
-            ArchiveRecord::Redacted(redacted),
+            ArchiveRecord::Redacted(redacted.clone()),
         ])
         .unwrap();
+        redacted.envelope.kind = "room.note".to_owned();
+        let error = verify_archive_record(&ArchiveRecord::Redacted(redacted)).unwrap_err();
+        assert_eq!(error.code(), Some("invalid_record_chain"));
+        let mut custom = second.envelope.event;
+        custom.kind = "research.note".to_owned();
+        custom.payload = json!("text");
+        let error = validate_discourse_envelope(&author.sign_event(custom).unwrap()).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("custom event payload must be an object"));
         assert!(redact_server_record(&first_value).is_err());
     }
 }

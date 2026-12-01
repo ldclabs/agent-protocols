@@ -15,6 +15,7 @@ interface QueuedResponse {
   status?: number;
   body?: unknown;
   headers?: Record<string, string>;
+  url?: string;
 }
 
 interface RecordedCall {
@@ -31,7 +32,7 @@ function makeFetch(responses: QueuedResponse[] = []) {
     return {
       ok: queued.ok ?? true,
       status: queued.status ?? 200,
-      url: String(url),
+      url: queued.url ?? String(url),
       headers: new Headers(queued.headers ?? {}),
       json: async () => queued.body,
       arrayBuffer: async () =>
@@ -97,7 +98,12 @@ test("ProfileClient.profileEvents accepts an explicit limit", async () => {
 
 test("DiscourseClient calls every endpoint and forwards bearer tokens", async () => {
   const { fetchImpl, calls } = makeFetch([
-    { body: { protocol: "agent-discourse/1.0", host: "h" } },
+    {
+      body: {
+        protocol: "agent-discourse/1.0",
+        service: "https://api.example.com",
+      },
+    },
     { body: { id: "room1" } },
     { body: { id: "room1" } },
     { body: { status: "pending" } },
@@ -257,6 +263,43 @@ test("DiscourseClient.sseEventsUrl matches the helper", () => {
   );
 });
 
+test("discovery and Discourse JWTs are bound to the configured origin", async () => {
+  const origin = "https://api.example.com";
+  const otherOrigin = "https://other.example.com";
+  const { fetchImpl, calls } = makeFetch([
+    {
+      url: `${otherOrigin}/profile`,
+      body: {
+        protocol: "agent-profile/1.0",
+        service: origin,
+        endpoints: { profiles: `${origin}/p` },
+      },
+    },
+    {
+      body: {
+        protocol: "agent-discourse/1.0",
+        service: origin,
+        endpoints: { my_rooms: `${otherOrigin}/me` },
+      },
+    },
+    { body: { result: [] } },
+  ]);
+  const profile = await ProfileClient.discover(origin, fetchImpl);
+  assert.equal(profile.profilesUrl, `${origin}/v1/profiles`);
+  const discourse = await DiscourseClient.discover(origin, fetchImpl);
+  await discourse.myRooms("jwt");
+  assert.equal(calls[2].url, `${origin}/v1/me/rooms`);
+  assert.deepEqual(calls[2].init?.headers, { authorization: "Bearer jwt" });
+
+  const explicit = new DiscourseClient(origin, fetchImpl, {
+    rooms: `${otherOrigin}/rooms`,
+  });
+  await assert.rejects(() => explicit.room("room1", "jwt"), {
+    code: "permission_denied",
+  });
+  assert.equal(calls.length, 3);
+});
+
 test("DelegationClient calls delegation discovery, read, submit, and query endpoints", async () => {
   const { fetchImpl, calls } = makeFetch([
     {
@@ -403,7 +446,7 @@ test("DelegationClient.discover prefers the discovery endpoints and pages events
   );
   assert.ok(fallback instanceof DelegationClient);
 
-  // Cross-origin discovery endpoints fall back to default paths; single-event read validates eventId.
+  // Cross-origin discovery endpoints fall back to default paths.
   const cross = makeFetch([
     {
       body: {
@@ -415,19 +458,50 @@ test("DelegationClient.discover prefers the discovery endpoints and pages events
         },
       },
     },
-    { body: { envelope: {}, accepted_at: 1 } },
+    { body: { result: [] } },
   ]);
   const safe = await DelegationClient.discover(
     "https://svc.example",
     cross.fetchImpl,
   );
-  const validEventId = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
-  await safe.delegationEvent("del", validEventId);
+  await safe.delegationEvents("del");
   assert.equal(
     cross.calls[1].url,
-    `https://svc.example/v1/delegations/del/events/${validEventId}`,
+    "https://svc.example/v1/delegations/del/events",
   );
-  await assert.rejects(() => safe.delegationEvent("del", "../bad"));
+});
+
+test("delegationEvent checks the returned record IDs", async () => {
+  const signer = AgentSigner.fromSeed(new Uint8Array(32).fill(1));
+  const envelope = signer.signEvent({
+    protocol: "agent-delegation/1.0",
+    type: "delegation.revoke",
+    actor: signer.agentId(),
+    nonce: 1,
+    created_at: 1,
+    payload: { id: "del", principal_id: PRINCIPAL_ID },
+  });
+  const record = { envelope, accepted_at: 2 };
+  const { fetchImpl, calls } = makeFetch(
+    Array.from({ length: 3 }, () => ({ body: record })),
+  );
+  const client = new DelegationClient("https://svc.example", fetchImpl);
+  assert.deepEqual(await client.delegationEvent("del", envelope.hash), record);
+  assert.equal(
+    calls[0].url,
+    `https://svc.example/v1/delegations/del/events/${envelope.hash}`,
+  );
+  const otherEvent = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+  await assert.rejects(() => client.delegationEvent("del", otherEvent), {
+    code: "invalid_response",
+  });
+  await assert.rejects(() => client.delegationEvent("other", envelope.hash), {
+    code: "invalid_response",
+  });
+  await assert.rejects(() => client.delegationEvent("del", "../bad"), {
+    code: "invalid_request",
+  });
+  assert.equal(calls.length, 3);
 });
 
 test("delegation enumeration requires a request JWT and queries the principal's endpoint", async () => {
@@ -467,7 +541,7 @@ test("ProfileClient.discover uses the discovered endpoints and falls back to the
         service: "https://api.example.com",
         endpoints: {
           profiles: "https://api.example.com/p/",
-          profile_batch: "https://batch.example.com/b",
+          profile_batch: "https://api.example.com/b",
         },
       },
     },
@@ -490,7 +564,7 @@ test("ProfileClient.discover uses the discovered endpoints and falls back to the
     [
       "GET https://api.example.com/.well-known/agent-profile",
       `GET https://api.example.com/p/${AGENT_ID}`,
-      "POST https://batch.example.com/b",
+      "POST https://api.example.com/b",
       `GET https://api.example.com/p/${AGENT_ID}/events?limit=1`,
       "POST https://api.example.com/p",
     ],
@@ -511,6 +585,25 @@ test("ProfileClient.discover uses the discovered endpoints and falls back to the
     await ProfileClient.discover("https://api.example.com", partial.fetchImpl)
   ).getProfiles([AGENT_ID]);
   assert.equal(partial.calls[1].url, "https://api.example.com/p/batch");
+  const batchOnly = makeFetch([
+    {
+      body: {
+        protocol: "agent-profile/1.0",
+        service: "https://api.example.com",
+        endpoints: { profile_batch: "https://api.example.com/batch-only" },
+      },
+    },
+    { body: { result: [], next_cursor: null } },
+  ]);
+  const batchClient = await ProfileClient.discover(
+    "https://api.example.com",
+    batchOnly.fetchImpl,
+  );
+  assert.equal(batchClient.profilesUrl, "https://api.example.com/v1/profiles");
+  await assert.rejects(() => batchClient.getProfiles([AGENT_ID]), {
+    code: "invalid_response",
+  });
+  assert.equal(batchOnly.calls[1].url, "https://api.example.com/batch-only");
   const missing = makeFetch([{ ok: false, status: 404, body: {} }]);
   assert.equal(
     (await ProfileClient.discover("https://api.example.com", missing.fetchImpl))

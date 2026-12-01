@@ -332,7 +332,10 @@ def validate_room_id(room_id: Any) -> None:
 
 def validate_discourse_envelope(envelope: Envelope) -> None:
     verify_envelope(envelope)
-    validate_discourse_event_fields(envelope["event"])
+    event = envelope["event"]
+    validate_discourse_event_fields(event)
+    if not is_builtin_event_type(event["type"]) and not isinstance(event["payload"], dict):
+        raise AgentProtocolError("invalid_event", "custom event payload must be an object")
 
 
 def validate_discourse_event_fields(event: Event) -> None:
@@ -1011,9 +1014,21 @@ def redact_server_record(record: dict[str, Any]) -> dict[str, Any]:
     """Replaces a record's envelope with its redacted form (Section 14.1). Only
     `message.create` and custom-type records may be redacted."""
     event_type = record["envelope"]["event"]["type"]
-    if is_builtin_event_type(event_type) and event_type != MESSAGE_CREATE:
+    if not _is_redactable_event_type(event_type):
         raise AgentProtocolError("invalid_event", f"{event_type} records cannot be redacted")
     return {**record, "envelope": {"hash": record["envelope"]["hash"], "redacted": True, "type": event_type}}
+
+
+def _is_redactable_event_type(event_type: Any) -> bool:
+    if event_type == MESSAGE_CREATE:
+        return True
+    if not isinstance(event_type, str):
+        return False
+    try:
+        validate_custom_event_type_name(event_type)
+    except AgentProtocolError:
+        return False
+    return True
 
 
 def verify_server_record(record: dict[str, Any]) -> None:
@@ -1030,7 +1045,7 @@ def verify_server_record(record: dict[str, Any]) -> None:
         raise AgentProtocolError("invalid_record_hash", f"invalid server record hash: expected {expected}, got {record['hash']}")
     if is_redacted_record(record):
         event_type = record["envelope"].get("type")
-        if is_builtin_event_type(event_type) and event_type != MESSAGE_CREATE:
+        if not _is_redactable_event_type(event_type):
             raise AgentProtocolError("invalid_record_chain", f"{event_type} records cannot be redacted")
 
 

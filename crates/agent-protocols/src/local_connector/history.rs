@@ -28,6 +28,11 @@ fn replay(
             "history genesis host mismatch".into(),
         ));
     }
+    if payload.end_time <= first.accepted_at {
+        return Err(SdkError::InvalidPayload(
+            "room end_time must follow acceptance".into(),
+        ));
+    }
     let mut resource = serde_json::to_value(&payload)?;
     for (field, value) in [
         ("id", json!(first.room_id)),
@@ -108,6 +113,14 @@ fn replay(
                         &registry,
                     )?;
                     validate_record_base_precondition(&room, record)?;
+                    if event.kind == "room.update" {
+                        let end_time = event.payload["end_time"].as_i64().or(room.room.end_time);
+                        if end_time.is_some_and(|end| end <= r.accepted_at) {
+                            return Err(SdkError::InvalidPayload(
+                                "room end_time must follow acceptance".into(),
+                            ));
+                        }
+                    }
                     if event.kind == "room.join.review" {
                         validate_room_join_review_payload(
                             &serde_json::from_value(event.payload.clone())?,
@@ -184,6 +197,73 @@ fn referenced_packs(records: &[ArchiveRecord]) -> Result<BTreeMap<String, String
     Ok(references)
 }
 
+fn read_pack_document(bytes: &[u8]) -> Result<PackDocument> {
+    let invalid = || SdkError::PackUnavailable("invalid pack document".into());
+    let value: Value = crate::http_client::decode_json(bytes).map_err(|_| invalid())?;
+    let mut schema = catalog::catalog_data()["schemas"]["agent-discourse/1.0"].clone();
+    schema["$ref"] = json!("#/$defs/packDocument");
+    let validator = jsonschema::validator_for(&schema).map_err(|_| invalid())?;
+    if !validator.is_valid(&value) {
+        return Err(invalid());
+    }
+    serde_json::from_value(value).map_err(|_| invalid())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::discourse::{build_server_record, discourse_event, room_create_event, Visibility};
+
+    #[test]
+    fn history_checks_room_acceptance_times_and_pack_documents() {
+        let host = "https://rooms.example";
+        let signer = AgentSigner::from_seed([1; 32]);
+        let create = signer
+            .sign_event(room_create_event(
+                signer.agent_id(),
+                1,
+                1,
+                RoomCreatePayload::new(host, "Research", Visibility::Public, 1, 200),
+            ))
+            .unwrap();
+        let first = build_server_record("room1", 1, None, 10, create.clone()).unwrap();
+        let late = build_server_record("room1", 1, None, 200, create).unwrap();
+        let update = signer
+            .sign_event(discourse_event(
+                "room.update",
+                signer.agent_id(),
+                11,
+                2,
+                "room1",
+                first.seq,
+                &first.hash,
+                json!({"end_time": 20}),
+            ))
+            .unwrap();
+        let second = build_server_record("room1", 2, Some(first.hash.clone()), 20, update).unwrap();
+        let into_archive = |value| serde_json::from_value::<ArchiveRecord>(value).unwrap();
+        let first = into_archive(serde_json::to_value(first).unwrap());
+        let late = into_archive(serde_json::to_value(late).unwrap());
+        assert!(replay(std::slice::from_ref(&first), host, &BTreeMap::new()).is_ok());
+        for records in [vec![late], vec![first, ArchiveRecord::Signed(second)]] {
+            assert!(matches!(replay(&records, host, &BTreeMap::new()),
+                Err(SdkError::InvalidPayload(message)) if message.contains("end_time must follow acceptance")));
+        }
+
+        let mut document = json!({"protocol": "agent-discourse/1.0", "packs": [{
+            "id": "https://rooms.example/pack.json", "title": "Research", "types": [{
+                "type": "research.note", "kind": "message", "title": "Note", "schema": {}
+            }]
+        }]});
+        assert!(read_pack_document(&serde_json::to_vec(&document).unwrap()).is_ok());
+        document["protocol"] = json!("agent-discourse/2.0");
+        assert!(matches!(
+            read_pack_document(&serde_json::to_vec(&document).unwrap()),
+            Err(SdkError::PackUnavailable(_))
+        ));
+    }
+}
+
 impl LocalConnector {
     pub(super) async fn remote_timeline(&self, input: RoomTimelineInput) -> Result<Value> {
         if input.mark_read || input.unread_only {
@@ -227,9 +307,9 @@ impl LocalConnector {
         for (url, digest) in referenced_packs(&records)? {
             let bytes = self.connector_get(&url, None).await?.bytes().await?;
             verify_pack_digest(&bytes, &digest)?;
-            let document: PackDocument = crate::http_client::decode_json(&bytes)?;
+            let document = read_pack_document(&bytes)?;
             let pack = document.packs.iter().find(|p| p.id == url).ok_or_else(|| {
-                SdkError::InvalidPayload("external pack identity mismatch".into())
+                SdkError::PackUnavailable("external pack identity mismatch".into())
             })?;
             packs.insert(url, pack.clone());
         }
@@ -267,6 +347,9 @@ impl LocalConnector {
         let key = self.resolve_room_key(input.host.as_deref(), &input.room_id)?;
         self.require_allowed_host(&key.0)?;
         let client = self.discourse(&key.0).await?;
+        if service_origin(client.rooms_url())? != key.0 {
+            return Err(SdkError::PermissionDenied);
+        }
         let jwt = self.request_jwt(&key.0)?;
         let manifest: ArchiveManifest = crate::http_client::read_json(
             self.connector_get(
@@ -321,13 +404,13 @@ impl LocalConnector {
                 .bytes()
                 .await?;
             verify_pack_digest(&bytes, &entry.digest)?;
-            let document: PackDocument = crate::http_client::decode_json(&bytes)?;
+            let document = read_pack_document(&bytes)?;
             let pack = document
                 .packs
                 .iter()
                 .find(|p| p.id == entry.pack)
                 .ok_or_else(|| {
-                    SdkError::InvalidPayload("archived pack identity mismatch".into())
+                    SdkError::PackUnavailable("archived pack identity mismatch".into())
                 })?;
             packs.insert(entry.pack.clone(), pack.clone());
             documents.push(document);

@@ -36,9 +36,10 @@ impl LocalConnector {
         Ok(response)
     }
 
-    async fn verified_profile_client(&self, service: &str) -> Result<ProfileClient> {
+    pub(super) async fn verified_profile_client(&self, service: &str) -> Result<ProfileClient> {
         self.require_allowed_origin(service)?;
-        let client = ProfileClient::discover_with_client(service, self.http.clone()).await;
+        let client =
+            ProfileClient::discover_with_endpoint_policy(service, self.http.clone(), true).await;
         self.require_allowed_origin(client.profiles_url())?;
         Ok(client)
     }

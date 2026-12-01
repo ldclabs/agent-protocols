@@ -20,13 +20,14 @@ AGENT_ID = AgentSigner.from_seed(bytes([1]) * 32).agent_id()
 class FakeResponse:
     status_code = 200
 
-    def __init__(self, payload, *, status=None, headers=None, text=None):
+    def __init__(self, payload, *, status=None, headers=None, text=None, url=None):
         self._payload = payload
         if status is not None:
             self.status_code = status
         self.headers = headers or {}
         self.text = text if text is not None else json.dumps(payload)
         self.content = self.text.encode("utf-8")
+        self.url = url
 
     def json(self):
         return self._payload
@@ -115,7 +116,8 @@ class ProfileClientTests(unittest.TestCase):
 
 class DiscourseClientTests(unittest.TestCase):
     def test_every_endpoint_and_bearer_tokens(self):
-        session = FakeSession([FakeResponse({"ok": True}) for _ in range(12)])
+        discovery = {"protocol": "agent-discourse/1.0", "service": "https://api.example.com"}
+        session = FakeSession([FakeResponse(discovery)] + [FakeResponse({"ok": True}) for _ in range(11)])
         client = DiscourseClient("https://api.example.com", session=session)
         envelope = {"hash": "h", "event": {}, "signature": "s"}
 
@@ -212,6 +214,7 @@ class DelegationClientTests(unittest.TestCase):
 
     def test_every_endpoint_uses_expected_method_and_path(self):
         responses = [FakeResponse({"ok": True}) for _ in range(6)]
+        responses[0] = FakeResponse(DISCOVERY)
         responses[1] = FakeResponse(PRINCIPAL_DOCUMENT)
         session = FakeSession(responses)
         client = DelegationClient("https://api.al.ink/", session=session)
@@ -283,21 +286,40 @@ class DelegationClientTests(unittest.TestCase):
         client.delegation("del_1")
         self.assertEqual(session.calls[1][1], "https://api.example.com/v1/delegations/del_1")
 
-        # Cross-origin discovery endpoints fall back to default paths; single-event read validates event_id.
+        # Cross-origin discovery endpoints fall back to default paths.
         cross = FakeSession([
             FakeResponse({
                 "protocol": "agent-delegation/1.0",
                 "service": "https://api.example.com",
                 "endpoints": {"delegations": "https://evil.example/d", "query": "https://evil.example/q"},
             }),
-            FakeResponse({"envelope": {}, "accepted_at": 1}),
+            FakeResponse({"result": []}),
         ])
         safe = DelegationClient.discover("https://api.example.com", session=cross)
-        event_id = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
-        safe.delegation_event("del_1", event_id)
-        self.assertEqual(cross.calls[1][1], f"https://api.example.com/v1/delegations/del_1/events/{event_id}")
-        with self.assertRaises(Exception):
-            safe.delegation_event("del_1", "../bad")
+        safe.delegation_events("del_1")
+        self.assertEqual(cross.calls[1][1], "https://api.example.com/v1/delegations/del_1/events")
+
+    def test_delegation_event_checks_the_returned_record_ids(self):
+        signer = AgentSigner.from_seed(bytes([1]) * 32)
+        envelope = signer.sign_event({
+            "protocol": "agent-delegation/1.0", "type": "delegation.revoke", "actor": signer.agent_id(),
+            "nonce": 1, "created_at": 1, "payload": {"id": "del_1", "principal_id": PRINCIPAL_ID},
+        })
+        record = {"envelope": envelope, "accepted_at": 2}
+        session = FakeSession([FakeResponse(record) for _ in range(3)])
+        client = DelegationClient("https://api.example.com", session=session)
+        event_id = envelope["hash"]
+        self.assertEqual(client.delegation_event("del_1", event_id), record)
+        self.assertEqual(session.calls[0][1], f"https://api.example.com/v1/delegations/del_1/events/{event_id}")
+        other_event = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        for delegation_id, requested_event in [("del_1", other_event), ("other", event_id)]:
+            with self.assertRaises(AgentProtocolError) as error:
+                client.delegation_event(delegation_id, requested_event)
+            self.assertEqual(error.exception.code, "invalid_response")
+        with self.assertRaises(AgentProtocolError) as error:
+            client.delegation_event("del_1", "../bad")
+        self.assertEqual(error.exception.code, "invalid_request")
+        self.assertEqual(len(session.calls), 3)
 
     def test_enumeration_requires_a_jwt_and_queries_the_principal_endpoint(self):
         session = FakeSession([FakeResponse({"result": []}), FakeResponse({"result": []})])
@@ -404,13 +426,32 @@ class DiscourseDiscoveryTests(unittest.TestCase):
         missing = DiscourseClient.discover("https://api.example.com", FakeSession([FakeResponse({}, status=404)]))
         self.assertEqual(missing.rooms_url, "https://api.example.com/v1/rooms")
 
+    def test_discovery_and_jwts_are_bound_to_the_configured_origin(self):
+        origin, other = "https://api.example.com", "https://other.example.com"
+        session = FakeSession([
+            FakeResponse({"protocol": "agent-profile/1.0", "service": origin,
+                          "endpoints": {"profiles": f"{origin}/p"}}, url=f"{other}/profile"),
+            FakeResponse({"protocol": "agent-discourse/1.0", "service": origin,
+                          "endpoints": {"my_rooms": f"{other}/me"}}),
+            FakeResponse({"result": []}),
+        ])
+        self.assertEqual(ProfileClient.discover(origin, session).profiles_url, f"{origin}/v1/profiles")
+        DiscourseClient.discover(origin, session).my_rooms("jwt")
+        self.assertEqual(session.calls[2][1:3], (f"{origin}/v1/me/rooms", {"Authorization": "Bearer jwt"}))
+
+        explicit = DiscourseClient(origin, session, {"rooms": f"{other}/rooms"})
+        with self.assertRaises(AgentProtocolError) as error:
+            explicit.room("room1", jwt="jwt")
+        self.assertEqual(error.exception.code, "permission_denied")
+        self.assertEqual(len(session.calls), 3)
+
 
 class ProfileDiscoveryTests(unittest.TestCase):
     def test_discover_uses_the_discovered_endpoints_and_falls_back_to_defaults(self):
         profile = {"id": AGENT_ID, "name": "A"}
         session = FakeSession([
             FakeResponse({"protocol": "agent-profile/1.0", "service": "https://api.example.com",
-                          "endpoints": {"profiles": "https://api.example.com/p/", "profile_batch": "https://batch.example.com/b"}}),
+                          "endpoints": {"profiles": "https://api.example.com/p/", "profile_batch": "https://api.example.com/b"}}),
             FakeResponse(profile), FakeResponse({"result": []}), FakeResponse({"result": []}), FakeResponse(profile),
         ])
         client = ProfileClient.discover("https://api.example.com/", session)
@@ -422,7 +463,7 @@ class ProfileDiscoveryTests(unittest.TestCase):
         self.assertEqual([(call[0], call[1]) for call in session.calls], [
             ("GET", "https://api.example.com/.well-known/agent-profile"),
             ("GET", f"https://api.example.com/p/{AGENT_ID}"),
-            ("POST", "https://batch.example.com/b"),
+            ("POST", "https://api.example.com/b"),
             ("GET", f"https://api.example.com/p/{AGENT_ID}/events?limit=1"),
             ("POST", "https://api.example.com/p"),
         ])
@@ -433,6 +474,17 @@ class ProfileDiscoveryTests(unittest.TestCase):
                           "endpoints": {"profiles": "https://api.example.com/p"}}),
         ]))
         self.assertEqual(partial.batch_url, "https://api.example.com/p/batch")
+        batch_only = FakeSession([
+            FakeResponse({"protocol": "agent-profile/1.0", "service": "https://api.example.com",
+                          "endpoints": {"profile_batch": "https://api.example.com/batch-only"}}),
+            FakeResponse({"result": [], "next_cursor": None}),
+        ])
+        batch_client = ProfileClient.discover("https://api.example.com", batch_only)
+        self.assertEqual(batch_client.profiles_url, "https://api.example.com/v1/profiles")
+        with self.assertRaises(AgentProtocolError) as error:
+            batch_client.get_profiles([AGENT_ID])
+        self.assertEqual(error.exception.code, "invalid_response")
+        self.assertEqual(batch_only.calls[1][1], "https://api.example.com/batch-only")
         missing = ProfileClient.discover("https://api.example.com", FakeSession([FakeResponse({}, status=404)]))
         self.assertEqual(missing.profiles_url, "https://api.example.com/v1/profiles")
 

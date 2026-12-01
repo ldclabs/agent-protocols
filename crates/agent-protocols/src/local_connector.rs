@@ -1300,10 +1300,7 @@ impl LocalConnector {
             }
         }
         let payload: ProfileUpdatePayload = serde_json::from_value(profile)?;
-        // The allowlist covers the discovered origin too, since the connector signs for it.
-        let client =
-            ProfileClient::discover_with_client(&input.profile_service, self.http.clone()).await;
-        self.require_allowed_origin(client.profiles_url())?;
+        let client = self.verified_profile_client(&input.profile_service).await?;
         let (materialized, envelope) = submit_signed!(
             self,
             self.sign_profile_update(payload.clone()),
@@ -2163,7 +2160,8 @@ impl LocalConnector {
         let client = match cached {
             Some(client) => client,
             None => {
-                let discovered = DiscourseClient::from_discovery(&host, self.http.clone()).await;
+                let discovered =
+                    DiscourseClient::from_discovery(&host, self.http.clone(), true).await;
                 let (client, keep) = match discovered {
                     Ok(client) => (client, true),
                     // Discovery is optional: a host that answers without a

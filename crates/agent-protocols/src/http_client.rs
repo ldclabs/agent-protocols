@@ -8,8 +8,8 @@ use serde_json::Value;
 use crate::delegation::{
     validate_delegation_id, validate_delegation_query_request, validate_principal_document,
     validate_principal_resolution, DelegationCredential, DelegationEventsResponse,
-    DelegationQueryRequest, DelegationQueryResponse, DelegationRecord, DelegationServiceDiscovery,
-    DelegationServiceEndpoints, PrincipalDocument,
+    DelegationPayload, DelegationQueryRequest, DelegationQueryResponse, DelegationRecord,
+    DelegationServiceDiscovery, DelegationServiceEndpoints, PrincipalDocument,
 };
 use crate::discourse::{
     AgentStatus, AgentStatusInput, AgentStatusListResponse, DiscourseProtocolDiscovery,
@@ -19,11 +19,12 @@ use crate::discourse::{
 use crate::error::Result;
 use crate::error::SdkError;
 use crate::identity::{
-    service_origin, AgentId, Envelope, ErrorResponse, ListResponse, MAX_NONCE_HEADER,
+    service_origin, AgentId, DiscoveryDocument, Envelope, ErrorResponse, ListResponse,
+    MAX_NONCE_HEADER,
 };
 use crate::profile::{
     AgentProfile, ProfileBatchReadRequest, ProfileBatchReadResponse, ProfileCache,
-    ProfileEventsResponse, ProfileServiceDiscovery, ProfileServiceEndpoints, ProfileUpdatePayload,
+    ProfileEventsResponse, ProfileServiceEndpoints, ProfileUpdatePayload,
 };
 
 /// Principal URLs come from signed events that anyone can submit, so every
@@ -171,31 +172,35 @@ impl ProfileClient {
     }
 
     pub async fn discover_with_client(origin: &str, inner: reqwest::Client) -> Self {
+        Self::discover_with_endpoint_policy(origin, inner, false).await
+    }
+
+    pub(crate) async fn discover_with_endpoint_policy(
+        origin: &str,
+        inner: reqwest::Client,
+        allow_cross_origin: bool,
+    ) -> Self {
         let base = origin.trim_end_matches('/');
-        let discovered: Result<ProfileServiceDiscovery> =
-            send_json(inner.get(format!("{base}/.well-known/agent-profile"))).await;
-        match discovered {
-            Ok(discovery)
-                if validate_discovery_metadata(
-                    base,
-                    crate::profile::PROTOCOL,
-                    &discovery.protocol,
-                    &discovery.service,
-                    [
-                        Some(discovery.endpoints.profiles.as_str()),
-                        discovery.endpoints.profile_batch.as_deref(),
-                    ]
-                    .into_iter()
-                    .flatten(),
-                    false,
-                )
-                .is_ok() =>
-            {
-                Self::with_endpoints(inner, &discovery.endpoints)
-            }
-            // Discovery is optional; invalid or missing discovery falls back to default paths.
-            _ => Self::with_client(base, inner),
-        }
+        let Ok(mut discovery) = read_discovery::<DiscoveryDocument>(
+            &inner,
+            base,
+            crate::profile::PROTOCOL,
+            allow_cross_origin,
+        )
+        .await
+        else {
+            return Self::with_client(base, inner);
+        };
+        Self::with_endpoints(
+            inner,
+            &ProfileServiceEndpoints {
+                profiles: discovery
+                    .endpoints
+                    .remove("profiles")
+                    .unwrap_or_else(|| join_url(base, "/v1/profiles")),
+                profile_batch: discovery.endpoints.remove("profile_batch"),
+            },
+        )
     }
 
     /// Base URL of profile reads, event history, and submission (Section 7.1).
@@ -242,7 +247,14 @@ impl ProfileClient {
         let request = ProfileBatchReadRequest {
             ids: agent_ids.to_vec(),
         };
-        send_json(self.inner.post(&self.batch_url).json(&request)).await
+        let response: Value = send_json(self.inner.post(&self.batch_url).json(&request)).await?;
+        if response.get("next_cursor").is_some() {
+            return Err(SdkError::protocol(
+                "invalid_response",
+                "profile batch response must not contain next_cursor",
+            ));
+        }
+        Ok(serde_json::from_value(response)?)
     }
 
     pub async fn profile_events(
@@ -330,7 +342,7 @@ impl DiscourseClient {
 
     pub async fn discover_with_client(origin: &str, inner: reqwest::Client) -> Self {
         let base = origin.trim_end_matches('/');
-        match Self::from_discovery(base, inner.clone()).await {
+        match Self::from_discovery(base, inner.clone(), false).await {
             Ok(client) => client,
             // Discovery is optional; the default paths apply.
             Err(_) => Self::with_client(base, inner),
@@ -338,20 +350,14 @@ impl DiscourseClient {
     }
 
     /// A client from the host's discovery document, which must be readable.
-    pub(crate) async fn from_discovery(origin: &str, inner: reqwest::Client) -> Result<Self> {
+    pub(crate) async fn from_discovery(
+        origin: &str,
+        inner: reqwest::Client,
+        allow_cross_origin: bool,
+    ) -> Result<Self> {
         let base = origin.trim_end_matches('/');
         let discovery: DiscourseProtocolDiscovery =
-            send_json(inner.get(format!("{base}/.well-known/agent-discourse"))).await?;
-        validate_discovery_metadata(
-            base,
-            crate::discourse::PROTOCOL,
-            &discovery.protocol,
-            &discovery.service,
-            ["rooms", "my_rooms"]
-                .into_iter()
-                .filter_map(|k| discovery.endpoints.get(k).map(String::as_str)),
-            false,
-        )?;
+            read_discovery(&inner, base, crate::discourse::PROTOCOL, allow_cross_origin).await?;
         Ok(Self::with_endpoints(base, inner, &discovery.endpoints))
     }
 
@@ -366,9 +372,11 @@ impl DiscourseClient {
     }
 
     pub async fn protocol(&self) -> Result<DiscourseProtocolDiscovery> {
-        send_json(
-            self.inner
-                .get(format!("{}/.well-known/agent-discourse", self.base_url)),
+        read_discovery(
+            &self.inner,
+            &self.base_url,
+            crate::discourse::PROTOCOL,
+            false,
         )
         .await
     }
@@ -400,13 +408,12 @@ impl DiscourseClient {
         request_id: &str,
         jwt: &str,
     ) -> Result<RoomJoinRequest> {
-        send_json(
-            self.inner
-                .get(format!(
-                    "{}/join-requests/{request_id}",
-                    self.room_url(room_id)
-                ))
-                .bearer_auth(jwt),
+        self.send_with_jwt(
+            self.inner.get(format!(
+                "{}/join-requests/{request_id}",
+                self.room_url(room_id)
+            )),
+            Some(jwt),
         )
         .await
     }
@@ -421,11 +428,12 @@ impl DiscourseClient {
             format!("{}/join-requests", self.room_url(room_id)),
             &options.pairs(),
         );
-        send_json(self.inner.get(path).bearer_auth(jwt)).await
+        self.send_with_jwt(self.inner.get(path), Some(jwt)).await
     }
 
     pub async fn room(&self, room_id: &str, jwt: Option<&str>) -> Result<RoomResponse> {
-        send_json(with_jwt(self.inner.get(self.room_url(room_id)), jwt)).await
+        self.send_with_jwt(self.inner.get(self.room_url(room_id)), jwt)
+            .await
     }
 
     /// Public room discovery (ADP Section 17): `GET /v1/rooms` lists the
@@ -449,7 +457,7 @@ impl DiscourseClient {
         options: &MyRoomsOptions,
     ) -> Result<ListResponse<RoomResponse>> {
         let path = with_query(self.my_rooms_url.clone(), &options.pairs());
-        send_json(self.inner.get(path).bearer_auth(jwt)).await
+        self.send_with_jwt(self.inner.get(path), Some(jwt)).await
     }
 
     pub async fn join_room(
@@ -501,7 +509,8 @@ impl DiscourseClient {
             format!("{}/events", self.room_url(room_id)),
             &options.pairs(),
         );
-        send_json(with_jwt(self.inner.get(path), options.jwt.as_deref())).await
+        self.send_with_jwt(self.inner.get(path), options.jwt.as_deref())
+            .await
     }
 
     pub async fn agent_statuses(
@@ -509,11 +518,11 @@ impl DiscourseClient {
         room_id: &str,
         jwt: Option<&str>,
     ) -> Result<AgentStatusListResponse> {
-        send_json(with_jwt(
+        self.send_with_jwt(
             self.inner
                 .get(format!("{}/agent-status", self.room_url(room_id))),
             jwt,
-        ))
+        )
         .await
     }
 
@@ -523,13 +532,13 @@ impl DiscourseClient {
         agent_id: &AgentId,
         jwt: Option<&str>,
     ) -> Result<AgentStatus> {
-        send_json(with_jwt(
+        self.send_with_jwt(
             self.inner.get(format!(
                 "{}/agent-status/{agent_id}",
                 self.room_url(room_id)
             )),
             jwt,
-        ))
+        )
         .await
     }
 
@@ -539,13 +548,27 @@ impl DiscourseClient {
         jwt: &str,
         status: &AgentStatusInput,
     ) -> Result<AgentStatus> {
-        send_json(
+        self.send_with_jwt(
             self.inner
                 .put(format!("{}/agent-status", self.room_url(room_id)))
-                .bearer_auth(jwt)
                 .json(status),
+            Some(jwt),
         )
         .await
+    }
+
+    async fn send_with_jwt<T: DeserializeOwned>(
+        &self,
+        request: reqwest::RequestBuilder,
+        jwt: Option<&str>,
+    ) -> Result<T> {
+        let request = with_jwt(request, jwt).build()?;
+        if jwt.is_some()
+            && request.url().origin().ascii_serialization() != service_origin(&self.base_url)?
+        {
+            return Err(SdkError::PermissionDenied);
+        }
+        read_json(self.inner.execute(request).await?).await
     }
 
     pub fn sse_events_url(&self, room_id: &str) -> String {
@@ -661,37 +684,21 @@ impl DelegationClient {
     }
 
     pub async fn discover_with_client(origin: &str, inner: reqwest::Client) -> Self {
-        let base = origin.trim_end_matches('/');
-        let discovered: Result<DelegationServiceDiscovery> =
-            send_json(inner.get(format!("{base}/.well-known/agent-delegation"))).await;
-        match discovered {
-            Ok(discovery)
-                if validate_discovery_metadata(
-                    base,
-                    crate::delegation::PROTOCOL,
-                    &discovery.protocol,
-                    &discovery.service,
-                    [
-                        discovery.endpoints.delegations.as_deref(),
-                        discovery.endpoints.query.as_deref(),
-                    ]
-                    .into_iter()
-                    .flatten(),
-                    true,
-                )
-                .is_ok() =>
-            {
-                Self::with_endpoints(base, inner, &discovery.endpoints)
+        let client = Self::with_client(origin, inner);
+        match client.protocol().await {
+            Ok(discovery) => {
+                Self::with_endpoints(client.base_url, client.inner, &discovery.endpoints)
             }
-            // Discovery is optional; invalid or missing discovery falls back to default paths.
-            _ => Self::with_client(base, inner),
+            Err(_) => client,
         }
     }
 
     pub async fn protocol(&self) -> Result<DelegationServiceDiscovery> {
-        send_json(
-            self.inner
-                .get(format!("{}/.well-known/agent-delegation", self.base_url)),
+        read_discovery(
+            &self.inner,
+            &self.base_url,
+            crate::delegation::PROTOCOL,
+            false,
         )
         .await
     }
@@ -778,12 +785,24 @@ impl DelegationClient {
         event_id: &str,
     ) -> Result<DelegationRecord> {
         validate_delegation_id(delegation_id)?;
-        validate_event_id(event_id)?;
-        send_json(self.inner.get(format!(
+        crate::knowledge::validate_knowledge_id(event_id)
+            .map_err(|_| SdkError::protocol("invalid_request", "invalid event id"))?;
+        let record: DelegationRecord = send_json(self.inner.get(format!(
             "{}/{delegation_id}/events/{event_id}",
             self.delegations_url
         )))
-        .await
+        .await?;
+        let returned_id = match &record.envelope.event.payload {
+            DelegationPayload::Grant(payload) => &payload.id,
+            DelegationPayload::Revoke(payload) => &payload.id,
+        };
+        if record.envelope.hash != event_id || returned_id != delegation_id {
+            return Err(SdkError::protocol(
+                "invalid_response",
+                "delegation record does not match the requested delegation and event IDs",
+            ));
+        }
+        Ok(record)
     }
 
     /// Every accepted record of a credential, following `next_cursor`.
@@ -1162,52 +1181,57 @@ impl KnowledgeClient {
     }
 }
 
-fn validate_discovery_metadata<'a>(
-    origin: &str,
+async fn read_discovery<T: DeserializeOwned>(
+    inner: &reqwest::Client,
+    base: &str,
     expected_protocol: &str,
-    actual_protocol: &str,
-    service: &str,
-    endpoints: impl IntoIterator<Item = &'a str>,
-    require_same_origin: bool,
-) -> Result<()> {
-    let expected_origin = service_origin(origin)?;
-    if actual_protocol != expected_protocol || service != expected_origin {
-        return Err(SdkError::InvalidPayload(
-            "discovery protocol or service mismatch".into(),
+    allow_cross_origin: bool,
+) -> Result<T> {
+    let name = expected_protocol
+        .split('/')
+        .next()
+        .unwrap_or(expected_protocol);
+    let response = inner
+        .get(format!("{base}/.well-known/{name}"))
+        .send()
+        .await?;
+    let expected_origin = service_origin(base)?;
+    let serving_origin = response.url().origin().ascii_serialization();
+    if serving_origin != expected_origin {
+        return Err(SdkError::protocol(
+            "invalid_response",
+            "discovery origin mismatch",
         ));
     }
-    for endpoint in endpoints {
-        let parsed = url::Url::parse(endpoint).map_err(|_| {
-            SdkError::InvalidPayload(format!("invalid discovery endpoint: {endpoint}"))
-        })?;
-        if (parsed.scheme() != "https" && parsed.scheme() != "http")
+    let value: Value = read_json(response).await?;
+    let document = <DiscoveryDocument as serde::Deserialize>::deserialize(&value)
+        .map_err(|_| SdkError::protocol("invalid_response", "invalid discovery document"))?;
+    if document.protocol != expected_protocol || document.service != expected_origin {
+        return Err(SdkError::protocol(
+            "invalid_response",
+            "discovery protocol or service mismatch",
+        ));
+    }
+    for endpoint in document.endpoints.values() {
+        let invalid_endpoint =
+            || SdkError::protocol("invalid_response", "invalid discovery endpoint");
+        let parsed = url::Url::parse(endpoint).map_err(|_| invalid_endpoint())?;
+        if (parsed.scheme() != "https"
+            && !(parsed.scheme() == "http" && expected_origin.starts_with("http://")))
             || parsed.host_str().is_none()
             || parsed.query().is_some()
             || parsed.fragment().is_some()
         {
-            return Err(SdkError::InvalidPayload(format!(
-                "invalid discovery endpoint: {endpoint}"
-            )));
+            return Err(invalid_endpoint());
         }
-        if require_same_origin && parsed.origin().ascii_serialization() != expected_origin {
-            return Err(SdkError::InvalidPayload(format!(
-                "cross-origin discovery endpoint: {endpoint}"
-            )));
+        if !allow_cross_origin && parsed.origin().ascii_serialization() != expected_origin {
+            return Err(SdkError::protocol(
+                "invalid_response",
+                "cross-origin discovery endpoint",
+            ));
         }
     }
-    Ok(())
-}
-
-fn validate_event_id(event_id: &str) -> Result<()> {
-    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    use base64::Engine;
-    let decoded = URL_SAFE_NO_PAD
-        .decode(event_id)
-        .map_err(|_| SdkError::protocol("invalid_request", "invalid event id"))?;
-    if decoded.len() != 32 {
-        return Err(SdkError::protocol("invalid_request", "invalid event id"));
-    }
-    Ok(())
+    Ok(serde_json::from_value(value)?)
 }
 
 /// Agent Mail transport with anonymous delivery and owner-authorized reads.

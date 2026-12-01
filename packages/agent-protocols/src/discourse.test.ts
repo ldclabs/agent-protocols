@@ -519,6 +519,26 @@ test("builds, redacts, and verifies server record chains and archives", () => {
   const redacted = redactServerRecord(record2);
   assert.deepEqual(redacted.envelope, { hash: envelope2.hash, redacted: true, type: eventType.MESSAGE_CREATE });
   verifyServerRecordChain([record1, redacted]);
+  assert.throws(
+    () =>
+      verifyServerRecord({
+        ...redacted,
+        envelope: { ...redacted.envelope, type: "room.note" },
+      }),
+    {
+      code: "invalid_record_chain",
+    },
+  );
+  assert.throws(
+    () =>
+      discourse.validateDiscourseEnvelope(
+        signer.signEvent({ ...event2, type: "research.note", payload: "text" }),
+      ),
+    {
+      code: "invalid_event",
+      message: /custom event payload must be an object/,
+    },
+  );
   assert.throws(() => redactServerRecord(record1), /cannot be redacted/);
 
   const manifest: discourse.ArchiveManifest = {

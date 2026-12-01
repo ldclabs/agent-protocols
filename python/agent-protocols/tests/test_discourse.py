@@ -389,6 +389,13 @@ def test_builds_redacts_and_verifies_record_chains():
     redacted = d.redact_server_record(second)
     assert redacted["envelope"] == {"hash": second["envelope"]["hash"], "redacted": True, "type": d.MESSAGE_CREATE}
     d.verify_server_record_chain([first, redacted])
+    redacted["envelope"]["type"] = "room.note"
+    with pytest.raises(AgentProtocolError) as error:
+        d.verify_server_record(redacted)
+    assert error.value.code == "invalid_record_chain"
+    custom = {**second["envelope"]["event"], "type": "research.note", "payload": "text"}
+    with pytest.raises(AgentProtocolError, match="custom event payload must be an object"):
+        d.validate_discourse_envelope(author.sign_event(custom))
     with pytest.raises(AgentProtocolError):
         d.redact_server_record(first)
     forged = {**first, "envelope": {"hash": create["hash"], "redacted": True, "type": d.ROOM_CREATE}}

@@ -159,6 +159,13 @@ pub(crate) fn validate_next_record(room: &LocalRoomState, record: &ArchiveRecord
     if record.pre_hash() != room.synced_hash.as_deref() {
         return Err(invalid("record pre_hash mismatch"));
     }
+    if room
+        .records
+        .last()
+        .is_some_and(|previous| previous.accepted_at() > record.accepted_at())
+    {
+        return Err(invalid("accepted_at must be monotonically non-decreasing"));
+    }
     Ok(())
 }
 

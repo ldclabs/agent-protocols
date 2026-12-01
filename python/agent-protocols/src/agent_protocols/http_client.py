@@ -12,11 +12,13 @@ except ImportError:  # pragma: no cover
     requests = None  # type: ignore[assignment]
 
 from .delegation import (
+    DELEGATION_PROTOCOL,
     validate_delegation_id,
     validate_delegation_query_request,
     validate_principal_document,
     validate_principal_resolution,
 )
+from .discourse import DISCOURSE_PROTOCOL
 from .errors import AgentProtocolError
 from .identity import (
     MAX_NONCE_HEADER, AgentId, Envelope, parse_strict_json, service_origin, validate_origin, verify_request_jwt,
@@ -27,7 +29,7 @@ from .knowledge import (
     validate_knowledge_id, validate_knowledge_query, validate_knowledge_query_response,
     validate_knowledge_record, validate_knowledge_search_request, validate_knowledge_search_response,
 )
-from .profile import ProfileCache
+from .profile import PROFILE_PROTOCOL, ProfileCache
 
 
 class HttpResponseError(Exception):
@@ -89,38 +91,33 @@ def _read_bounded_json(response: Any, limit: int, deadline: float) -> Any:
     return parse_strict_json(body)
 
 
-def _validate_discovery_metadata(
-    origin: str,
-    expected_protocol: str,
-    discovery: Any,
-    endpoint_keys: tuple[str, ...],
-    *,
-    require_same_origin: bool,
-) -> dict[str, str] | None:
-    expected_origin = service_origin(origin)
+def _read_discovery(session: Any, base: str, expected_protocol: str) -> dict[str, Any]:
+    name = expected_protocol.split("/", 1)[0]
+    response = session.get(f"{base}/.well-known/{name}")
+    expected_origin = service_origin(base)
+    response_url = getattr(response, "url", None)
+    if response_url and service_origin(response_url) != expected_origin:
+        raise AgentProtocolError("invalid_response", "discovery origin mismatch")
+    discovery = _read_json(response)
     if (
         not isinstance(discovery, dict)
         or discovery.get("protocol") != expected_protocol
         or discovery.get("service") != expected_origin
     ):
         raise AgentProtocolError("invalid_response", "discovery protocol or service mismatch")
-    endpoints = discovery.get("endpoints")
-    if endpoints is None:
-        return None
+    endpoints = discovery.get("endpoints", {})
     if not isinstance(endpoints, dict):
         raise AgentProtocolError("invalid_response", "discovery endpoints must be an object")
-    for key in endpoint_keys:
-        endpoint = endpoints.get(key)
-        if endpoint is None:
-            continue
-        if not isinstance(endpoint, str):
-            raise AgentProtocolError("invalid_response", f"invalid discovery endpoint: {endpoint!r}")
-        parsed = urlparse(endpoint)
-        if parsed.scheme not in ("https", "http") or not parsed.hostname or parsed.query or parsed.fragment:
-            raise AgentProtocolError("invalid_response", f"invalid discovery endpoint: {endpoint}")
-        if require_same_origin and service_origin(endpoint) != expected_origin:
-            raise AgentProtocolError("invalid_response", f"cross-origin discovery endpoint: {endpoint}")
-    return endpoints
+    for endpoint in endpoints.values():
+        if not isinstance(endpoint, str) or "?" in endpoint or "#" in endpoint:
+            raise AgentProtocolError("invalid_response", "invalid discovery endpoint")
+        try:
+            endpoint_origin = service_origin(endpoint)
+        except AgentProtocolError as exc:
+            raise AgentProtocolError("invalid_response", "invalid discovery endpoint") from exc
+        if endpoint_origin != expected_origin:
+            raise AgentProtocolError("invalid_response", "cross-origin discovery endpoint")
+    return discovery
 
 
 def _query(path: str, params: dict[str, Any]) -> str:
@@ -149,11 +146,8 @@ class ProfileClient:
         session = session or _requests_session()
         base = origin.rstrip("/")
         try:
-            discovery = _read_json(session.get(f"{base}/.well-known/agent-profile"))
-            endpoints = _validate_discovery_metadata(
-                base, "agent-profile/1.0", discovery, ("profiles", "profile_batch"), require_same_origin=False
-            )
-            return cls(base, session, endpoints, profile_cache=profile_cache)
+            discovery = _read_discovery(session, base, PROFILE_PROTOCOL)
+            return cls(base, session, discovery.get("endpoints"), profile_cache=profile_cache)
         except Exception:  # Discovery is optional; invalid or missing discovery falls back to default paths.
             return cls(base, session, profile_cache=profile_cache)
 
@@ -168,7 +162,10 @@ class ProfileClient:
         return _read_json(self.session.get(f"{self.profiles_url}/{agent_id}"))
 
     def get_profiles(self, agent_ids: list[AgentId]) -> dict[str, Any]:
-        return _read_json(self.session.post(self.batch_url, json={"ids": agent_ids}))
+        response = _read_json(self.session.post(self.batch_url, json={"ids": agent_ids}))
+        if not isinstance(response, dict) or not isinstance(response.get("result"), list) or "next_cursor" in response:
+            raise AgentProtocolError("invalid_response", "invalid profile batch response")
+        return response
 
     def profile_events(
         self, agent_id: AgentId, limit: int = 1, cursor: str | None = None
@@ -198,19 +195,14 @@ class DiscourseClient:
     def discover(cls, origin: str, session: Any | None = None) -> "DiscourseClient":
         """Builds a client for the host at ``origin`` from its discovery
         document, falling back to the default paths when the host publishes none."""
-        session = session or _requests_session()
-        base = origin.rstrip("/")
+        client = cls(origin, session)
         try:
-            discovery = _read_json(session.get(f"{base}/.well-known/agent-discourse"))
-            endpoints = _validate_discovery_metadata(
-                base, "agent-discourse/1.0", discovery, ("rooms", "my_rooms"), require_same_origin=False
-            )
-            return cls(base, session, endpoints)
+            return cls(origin, client.session, client.protocol().get("endpoints"))
         except Exception:  # Discovery is optional; invalid or missing discovery falls back to default paths.
-            return cls(base, session)
+            return client
 
     def protocol(self) -> dict[str, Any]:
-        return self._get(f"{self.base_url}/.well-known/agent-discourse")
+        return _read_discovery(self.session, self.base_url, DISCOURSE_PROTOCOL)
 
     def create_room(self, envelope: Envelope) -> dict[str, Any]:
         return self._post(self.rooms_url, envelope)
@@ -325,13 +317,18 @@ class DiscourseClient:
         return self._get(f"{self.rooms_url}/{room_id}/archive")
 
     def _get(self, url: str, jwt: str | None = None) -> Any:
-        return _read_json(self.session.get(url, headers=_auth_headers(jwt)))
+        return _read_json(self.session.get(url, headers=self._auth_headers(url, jwt)))
 
-    def _post(self, url: str, body: Any, jwt: str | None = None) -> Any:
-        return _read_json(self.session.post(url, json=body, headers=_auth_headers(jwt)))
+    def _post(self, url: str, body: Any) -> Any:
+        return _read_json(self.session.post(url, json=body))
 
     def _put(self, url: str, body: Any, jwt: str | None = None) -> Any:
-        return _read_json(self.session.put(url, json=body, headers=_auth_headers(jwt)))
+        return _read_json(self.session.put(url, json=body, headers=self._auth_headers(url, jwt)))
+
+    def _auth_headers(self, url: str, jwt: str | None) -> dict[str, str] | None:
+        if jwt and service_origin(url) != service_origin(self.base_url):
+            raise AgentProtocolError("permission_denied", "request JWT must stay on the host origin")
+        return _auth_headers(jwt)
 
 
 class DelegationClient:
@@ -350,19 +347,14 @@ class DelegationClient:
     def discover(cls, origin: str, session: Any | None = None) -> "DelegationClient":
         """Builds a client for the service at ``origin`` from its discovery
         document, falling back to the default paths when the service publishes none."""
-        session = session or _requests_session()
-        base = origin.rstrip("/")
+        client = cls(origin, session)
         try:
-            discovery = _read_json(session.get(f"{base}/.well-known/agent-delegation"))
-            endpoints = _validate_discovery_metadata(
-                base, "agent-delegation/1.0", discovery, ("delegations", "query"), require_same_origin=True
-            )
-            return cls(base, session, endpoints)
+            return cls(origin, client.session, client.protocol().get("endpoints"))
         except Exception:  # Discovery is optional; invalid or missing discovery falls back to default paths.
-            return cls(base, session)
+            return client
 
     def protocol(self) -> dict[str, Any]:
-        return _read_json(self.session.get(f"{self.base_url}/.well-known/agent-delegation"))
+        return _read_discovery(self.session, self.base_url, DELEGATION_PROTOCOL)
 
     def principal(self, principal_url: str | None = None) -> dict[str, Any]:
         """Resolves a principal document per Agent Delegation Section 3. A
@@ -389,7 +381,16 @@ class DelegationClient:
         (``GET {delegations}/{id}/events/{event_id}``, Agent Delegation Section 9.3)."""
         validate_delegation_id(delegation_id)
         validate_knowledge_id(event_id, code="invalid_request")
-        return _read_json(self.session.get(f"{self.delegations_url}/{delegation_id}/events/{event_id}"))
+        record = _read_json(self.session.get(f"{self.delegations_url}/{delegation_id}/events/{event_id}"))
+        try:
+            envelope = record["envelope"]
+            if envelope["hash"] == event_id and envelope["event"]["payload"]["id"] == delegation_id:
+                return record
+        except (KeyError, TypeError):
+            pass
+        raise AgentProtocolError(
+            "invalid_response", "delegation record does not match the requested delegation and event IDs"
+        )
 
     def all_delegation_events(self, delegation_id: str) -> list[dict[str, Any]]:
         """Every accepted record of a credential, following `next_cursor`."""

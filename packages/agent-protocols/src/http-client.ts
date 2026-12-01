@@ -61,6 +61,7 @@ import {
 } from "./discourse.js";
 import {
   AgentId,
+  DiscoveryDocument,
   Envelope,
   ErrorResponse,
   ListResponse,
@@ -71,6 +72,7 @@ import {
   ProfileCache,
   ProfileBatchReadResponse,
   ProfileEventsResponse,
+  PROFILE_PROTOCOL,
   ProfileServiceDiscovery,
   ProfileServiceEndpoints,
   ProfileUpdatePayload,
@@ -149,28 +151,22 @@ export class ProfileClient {
     origin: string,
     fetchImpl: FetchLike = fetch,
     profileCache = new ProfileCache(),
+    { allowCrossOrigin = false }: { allowCrossOrigin?: boolean } = {},
   ): Promise<ProfileClient> {
     const base = origin.replace(/\/$/, "");
     try {
-      const response = await fetchImpl(`${base}/.well-known/agent-profile`);
-      if (response.ok) {
-        const discovery =
-          await readProtocolJson<ProfileServiceDiscovery>(response);
-        validateDiscoveryMetadata(
-          base,
-          "agent-profile/1.0",
-          discovery.protocol,
-          discovery.service,
-          [discovery.endpoints?.profiles, discovery.endpoints?.profile_batch],
-          false,
-        );
-        return new ProfileClient(
-          base,
-          fetchImpl,
-          discovery.endpoints,
-          profileCache,
-        );
-      }
+      const discovery = await readDiscovery<ProfileServiceDiscovery>(
+        fetchImpl,
+        base,
+        PROFILE_PROTOCOL,
+        allowCrossOrigin,
+      );
+      return new ProfileClient(
+        base,
+        fetchImpl,
+        discovery.endpoints,
+        profileCache,
+      );
     } catch {
       // Discovery is optional; invalid or missing discovery falls back to default paths.
     }
@@ -193,7 +189,19 @@ export class ProfileClient {
   }
 
   async getProfiles(agentIds: AgentId[]): Promise<ProfileBatchReadResponse> {
-    return this.postJson(this.batchUrl, { ids: agentIds });
+    const response = await this.postJson<ProfileBatchReadResponse>(
+      this.batchUrl,
+      {
+        ids: agentIds,
+      },
+    );
+    if (
+      !Array.isArray(response?.result) ||
+      Object.hasOwn(response, "next_cursor")
+    ) {
+      throw protocolError("invalid_response", "invalid profile batch response");
+    }
+    return response;
   }
 
   async profileEvents(
@@ -257,30 +265,25 @@ export class DiscourseClient {
     origin: string,
     fetchImpl: FetchLike = fetch,
   ): Promise<DiscourseClient> {
-    const base = origin.replace(/\/$/, "");
+    const client = new DiscourseClient(origin, fetchImpl);
     try {
-      const response = await fetchImpl(`${base}/.well-known/agent-discourse`);
-      if (response.ok) {
-        const discovery =
-          await readProtocolJson<DiscourseProtocolDiscovery>(response);
-        validateDiscoveryMetadata(
-          base,
-          DISCOURSE_PROTOCOL,
-          discovery.protocol,
-          discovery.service,
-          [discovery.endpoints?.rooms, discovery.endpoints?.my_rooms],
-          false,
-        );
-        return new DiscourseClient(base, fetchImpl, discovery.endpoints);
-      }
+      const discovery = await client.protocol();
+      return new DiscourseClient(origin, fetchImpl, discovery.endpoints);
     } catch {
       // Discovery is optional; invalid or missing discovery falls back to default paths.
     }
-    return new DiscourseClient(base, fetchImpl);
+    return client;
   }
 
-  async protocol(): Promise<DiscourseProtocolDiscovery> {
-    return this.getJson(`${this.baseUrl}/.well-known/agent-discourse`);
+  async protocol({
+    allowCrossOrigin = false,
+  }: { allowCrossOrigin?: boolean } = {}): Promise<DiscourseProtocolDiscovery> {
+    return readDiscovery(
+      this.fetchImpl,
+      this.baseUrl,
+      DISCOURSE_PROTOCOL,
+      allowCrossOrigin,
+    );
   }
 
   async createRoom(
@@ -428,22 +431,15 @@ export class DiscourseClient {
 
   private async getJson<T>(url: string, jwt?: string): Promise<T> {
     const response = await this.fetchImpl(url, {
-      headers: jwt ? { authorization: `Bearer ${jwt}` } : undefined,
+      headers: this.authHeaders(url, jwt),
     });
     return readProtocolJson<T>(response);
   }
 
-  private async postJson<T>(
-    url: string,
-    body: unknown,
-    jwt?: string,
-  ): Promise<T> {
+  private async postJson<T>(url: string, body: unknown): Promise<T> {
     const response = await this.fetchImpl(url, {
       method: "POST",
-      headers: {
-        "content-type": "application/json",
-        ...(jwt ? { authorization: `Bearer ${jwt}` } : {}),
-      },
+      headers: { "content-type": "application/json" },
       body: JSON.stringify(body),
     });
     return readProtocolJson<T>(response);
@@ -458,11 +454,25 @@ export class DiscourseClient {
       method: "PUT",
       headers: {
         "content-type": "application/json",
-        ...(jwt ? { authorization: `Bearer ${jwt}` } : {}),
+        ...this.authHeaders(url, jwt),
       },
       body: JSON.stringify(body),
     });
     return readProtocolJson<T>(response);
+  }
+
+  private authHeaders(
+    url: string,
+    jwt?: string,
+  ): Record<string, string> | undefined {
+    if (!jwt) return undefined;
+    if (serviceOrigin(url) !== serviceOrigin(this.baseUrl)) {
+      throw protocolError(
+        "permission_denied",
+        "request JWT must stay on the host origin",
+      );
+    }
+    return { authorization: `Bearer ${jwt}` };
   }
 
   private roomUrl(roomId: string): string {
@@ -500,31 +510,21 @@ export class DelegationClient {
     origin: string,
     fetchImpl: FetchLike = fetch,
   ): Promise<DelegationClient> {
-    const base = origin.replace(/\/$/, "");
+    const client = new DelegationClient(origin, fetchImpl);
     try {
-      const response = await fetchImpl(`${base}/.well-known/agent-delegation`);
-      if (response.ok) {
-        const discovery =
-          await readProtocolJson<DelegationServiceDiscovery>(response);
-        validateDiscoveryMetadata(
-          base,
-          DELEGATION_PROTOCOL,
-          discovery.protocol,
-          discovery.service,
-          [discovery.endpoints?.delegations, discovery.endpoints?.query],
-          true,
-        );
-        return new DelegationClient(base, fetchImpl, discovery.endpoints);
-      }
+      const discovery = await client.protocol();
+      return new DelegationClient(origin, fetchImpl, discovery.endpoints);
     } catch {
       // Discovery is optional; invalid or missing discovery falls back to default paths.
     }
-    return new DelegationClient(base, fetchImpl);
+    return client;
   }
 
   async protocol(): Promise<DelegationServiceDiscovery> {
-    return this.getJson(
-      `${this.baseUrl.replace(/\/$/, "")}/.well-known/agent-delegation`,
+    return readDiscovery(
+      this.fetchImpl,
+      this.baseUrl.replace(/\/$/, ""),
+      DELEGATION_PROTOCOL,
     );
   }
 
@@ -567,9 +567,19 @@ export class DelegationClient {
   ): Promise<DelegationRecord> {
     validateDelegationId(delegationId);
     validateKnowledgeId(eventId, "invalid_request");
-    return this.getJson(
+    const record = await this.getJson<DelegationRecord>(
       `${this.delegationsUrl}/${delegationId}/events/${eventId}`,
     );
+    if (
+      record?.envelope?.hash !== eventId ||
+      record.envelope.event?.payload?.id !== delegationId
+    ) {
+      throw protocolError(
+        "invalid_response",
+        "delegation record does not match the requested delegation and event IDs",
+      );
+    }
+    return record;
   }
 
   /** Every accepted record of a credential, following `next_cursor`. */
@@ -984,48 +994,61 @@ export class KnowledgeClient {
   }
 }
 
-function validateDiscoveryMetadata(
-  origin: string,
+async function readDiscovery<T>(
+  fetchImpl: FetchLike,
+  base: string,
   expectedProtocol: string,
-  actualProtocol: unknown,
-  service: unknown,
-  endpoints: readonly (string | undefined)[],
-  requireSameOrigin: boolean,
-): void {
-  const expectedOrigin = serviceOrigin(origin);
-  if (actualProtocol !== expectedProtocol || service !== expectedOrigin) {
+  allowCrossOrigin = false,
+): Promise<T> {
+  const [name] = expectedProtocol.split("/");
+  const response = await fetchImpl(`${base}/.well-known/${name}`);
+  const expectedOrigin = serviceOrigin(base);
+  if (response.url && serviceOrigin(response.url) !== expectedOrigin) {
+    throw protocolError("invalid_response", "discovery origin mismatch");
+  }
+  const document = await readProtocolJson<DiscoveryDocument>(response);
+  if (
+    document?.protocol !== expectedProtocol ||
+    document.service !== expectedOrigin
+  ) {
     throw protocolError(
       "invalid_response",
       "discovery protocol or service mismatch",
     );
   }
-  for (const endpoint of endpoints) {
-    if (endpoint === undefined) continue;
-    let parsed: URL;
-    try {
-      parsed = new URL(endpoint);
-    } catch {
-      throw protocolError(
-        "invalid_response",
-        `invalid discovery endpoint: ${endpoint}`,
-      );
-    }
+  const { endpoints } = document;
+  if (endpoints === undefined) return document as T;
+  if (
+    endpoints === null ||
+    typeof endpoints !== "object" ||
+    Array.isArray(endpoints)
+  ) {
+    throw protocolError(
+      "invalid_response",
+      "discovery endpoints must be an object",
+    );
+  }
+  for (const endpoint of Object.values(endpoints)) {
     if (
-      (parsed.protocol !== "https:" && parsed.protocol !== "http:") ||
-      parsed.hostname === "" ||
-      parsed.search !== "" ||
-      parsed.hash !== ""
+      typeof endpoint !== "string" ||
+      endpoint.includes("?") ||
+      endpoint.includes("#")
     ) {
-      throw protocolError(
-        "invalid_response",
-        `invalid discovery endpoint: ${endpoint}`,
-      );
+      throw protocolError("invalid_response", "invalid discovery endpoint");
     }
-    if (requireSameOrigin && parsed.origin !== expectedOrigin) {
+    const endpointOrigin = serviceOrigin(endpoint);
+    if (
+      !endpointOrigin.startsWith("https://") &&
+      !expectedOrigin.startsWith("http://")
+    ) {
+      throw protocolError("invalid_response", "invalid discovery endpoint");
+    }
+    if (!allowCrossOrigin && endpointOrigin !== expectedOrigin) {
       throw protocolError(
         "invalid_response",
-        `cross-origin discovery endpoint: ${endpoint}`,
+        "cross-origin discovery endpoint",
       );
     }
   }
+  return document as T;
 }

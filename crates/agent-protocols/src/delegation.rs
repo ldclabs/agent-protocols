@@ -250,6 +250,7 @@ pub type DelegationRecord = AcceptedRecord<DelegationPayload>;
 pub struct DelegationServiceDiscovery {
     pub protocol: String,
     pub service: String,
+    #[serde(default)]
     pub endpoints: DelegationServiceEndpoints,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub features: Vec<String>,

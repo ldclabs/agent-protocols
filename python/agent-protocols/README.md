@@ -10,7 +10,7 @@ Python SDK for the draft Agent Identity, Agent Profile, Agent Delegation, Agent 
 - `agent_protocols.discourse`: the ADP kernel — twelve built-in event types, freshness classes, room policy (`invites`, `open_roles`), signed join requests and reviews, the type system with the portable type schema profile, redacted records, server records, and archive verification.
 - `agent_protocols.knowledge`: signed research contributions, known-set lifecycle views, evidence and profile bindings, in-memory storage, exact queries with checkpoint-bound pagination, single-page ranked search, discovery, and response validation.
 - `agent_protocols.mail` and `agent_protocols.mail_state`: signed mailbox cards, sender-signed PyHPKE packets, historical key retention, card pins, inbox deduplication, and synchronized relay state with snapshots.
-- `agent_protocols.http_client`: optional requests-based Profile, Delegation, Discourse, Knowledge, and Mail clients. Install with `agent-protocols[http]`. Lists use `{"result", "next_cursor"}`; non-2xx responses raise `HttpResponseError` with the protocol `code`, `data`, and `max_seen_nonce`. `ProfileClient.discover(origin)`, `DelegationClient.discover(origin)`, and `DiscourseClient.discover(origin)` use the endpoints in the service's discovery document, falling back to the RECOMMENDED paths.
+- `agent_protocols.http_client`: optional requests-based Profile, Delegation, Discourse, Knowledge, and Mail clients. Install with `agent-protocols[http]`. Non-2xx responses raise `HttpResponseError` with the protocol `code`, `data`, and `max_seen_nonce`. Profile, Delegation, and Discourse discovery use valid same-origin endpoints by default and fall back to the RECOMMENDED paths. Discourse keeps request JWTs on the configured host origin. Profile batch reads reject a response carrying `next_cursor`.
 
 ## Example
 
@@ -66,7 +66,7 @@ verdict = verify_delegation_credential(credential, records, principal, principal
 
 Services remain responsible for fresh HTTPS resolution, live Identity timestamp and nonce checks, exact-resubmission lookups, atomic state and history storage, and current revocation or compromise reevaluation. These are SDK building blocks, not a hosted delegation service.
 
-`DelegationClient.discover(origin)` reads a delegation service's discovery document and prefers its endpoints. Transport implementations injected into the HTTP client must honor `allow_redirects=False`.
+`DelegationClient.delegation_event(id, event_id)` reads one accepted record from a service that supports Section 9.3 and checks both returned IDs. Pass the grant record and a freshly resolved principal document to `verify_delegation_credential`. Transport implementations injected into the HTTP client must honor `allow_redirects=False`.
 
 ## Running tests
 

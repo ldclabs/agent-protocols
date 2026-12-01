@@ -159,6 +159,10 @@ export function validateNextRecord(
   if ((record.pre_hash ?? null) !== (room.syncedHash ?? null)) {
     throw invalidPayload("record pre_hash mismatch");
   }
+  const previous = room.records.at(-1);
+  if (previous && previous.accepted_at > record.accepted_at) {
+    throw invalidPayload("accepted_at must be monotonically non-decreasing");
+  }
 }
 
 /**

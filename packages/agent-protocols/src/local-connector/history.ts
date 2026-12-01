@@ -13,13 +13,16 @@ import {
   verifyServerRecordChain,
   type ArchiveRecord,
   type Pack,
+  type PackDocument,
   type Role,
   type RoomCreatePayload,
   type RoomJoinReviewPayload,
   type RoomResponse,
+  type RoomUpdatePayload,
   type TypeDeclaration,
 } from "../discourse.js";
-import type { AgentId } from "../identity.js";
+import { protocolError } from "../errors.js";
+import { parseStrictJson, type AgentId } from "../identity.js";
 import { CONNECTOR_CATALOG } from "./catalog-data.js";
 import {
   applyRecordProjection,
@@ -48,6 +51,8 @@ export function replayHistory(
   validateRoomCreatePayload(payload);
   if (payload.host !== host)
     throw invalidPayload("history genesis host mismatch");
+  if (payload.end_time <= first.accepted_at)
+    throw invalidPayload("room end_time must follow acceptance");
   const response: RoomResponse = {
     ...payload,
     id: first.room_id,
@@ -127,6 +132,13 @@ export function replayHistory(
           registry,
         );
         validateRecordBasePrecondition(room, record);
+        if (event.type === "room.update") {
+          const endTime =
+            (event.payload as RoomUpdatePayload).end_time ??
+            room.room.end_time!;
+          if (endTime <= record.accepted_at)
+            throw invalidPayload("room end_time must follow acceptance");
+        }
         if (event.type === "room.join.review")
           validateRoomJoinReviewPayload(
             event.payload as RoomJoinReviewPayload,
@@ -162,6 +174,26 @@ export function replayHistory(
     room.timeline.push(item);
   }
   return { items: room.timeline, room, stateVerified };
+}
+
+export function readPackDocument(bytes: Uint8Array): PackDocument {
+  const schema = {
+    ...CONNECTOR_CATALOG.schemas["agent-discourse/1.0"],
+    $ref: "#/$defs/packDocument",
+  } as unknown as Schema;
+  const invalid = () =>
+    protocolError("pack_unavailable", "invalid pack document");
+  let document: unknown;
+  try {
+    document = parseStrictJson(
+      new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes),
+    );
+  } catch {
+    throw invalid();
+  }
+  if (!new Validator(schema, "2020-12", false).validate(document).valid)
+    throw invalid();
+  return document as PackDocument;
 }
 
 /** Every external import is bound to signed raw-byte digest, not manifest metadata. */

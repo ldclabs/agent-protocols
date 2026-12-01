@@ -116,7 +116,7 @@ import {
   profileUpdateEvent,
 } from "../profile.js";
 import { Validator, type Schema } from "@cfworker/json-schema";
-import { replayHistory, referencedPacks } from "./history.js";
+import { readPackDocument, replayHistory, referencedPacks } from "./history.js";
 import { CONNECTOR_CATALOG } from "./catalog-data.js";
 import { KNOWLEDGE_SCHEMA } from "../knowledge-schema.js";
 
@@ -1407,11 +1407,13 @@ export class LocalConnector {
         await (await this.connectorResponse(url)).arrayBuffer(),
       );
       verifyPackDigest(bytes, digest);
-      const document = parseStrictJson(
-        new TextDecoder("utf-8", { fatal: true }).decode(bytes),
-      ) as PackDocument;
+      const document = readPackDocument(bytes);
       const pack = document.packs.find((p) => p.id === url);
-      if (!pack) throw invalidPayload("external pack identity mismatch");
+      if (!pack)
+        throw protocolError(
+          "pack_unavailable",
+          "external pack identity mismatch",
+        );
       packs[url] = pack;
     }
     const replay = replayHistory(records, key.host, packs);
@@ -1457,6 +1459,7 @@ export class LocalConnector {
     const key = this.resolveRoomKey(input.host, input.room_id);
     this.requireAllowedHost(key.host);
     const client = await this.discourse(key.host);
+    if (serviceOrigin(client.roomsUrl) !== key.host) throw permissionDenied();
     const jwt = this.requestJwt(key.host);
     const manifest = (await this.connectorJson(
       `${client.roomsUrl}/${key.roomId}/archive`,
@@ -1503,11 +1506,13 @@ export class LocalConnector {
         ).arrayBuffer(),
       );
       verifyPackDigest(bytes, entry.digest);
-      const document = parseStrictJson(
-        new TextDecoder("utf-8", { fatal: true }).decode(bytes),
-      ) as PackDocument;
+      const document = readPackDocument(bytes);
       const pack = document.packs.find((p) => p.id === entry.pack);
-      if (!pack) throw invalidPayload("archived pack identity mismatch");
+      if (!pack)
+        throw protocolError(
+          "pack_unavailable",
+          "archived pack identity mismatch",
+        );
       packs[entry.pack] = pack;
       documents.push(document);
     }
@@ -3994,7 +3999,7 @@ export class LocalConnector {
         const discovery = await new DiscourseClient(
           key,
           this.fetchImpl,
-        ).protocol();
+        ).protocol({ allowCrossOrigin: true });
         client = new DiscourseClient(key, this.fetchImpl, discovery.endpoints);
       } catch (error) {
         // Discovery is optional: a host that answers without a document uses
@@ -4013,7 +4018,14 @@ export class LocalConnector {
    * allowlist covers the discovered origin too, since the connector signs for it.
    */
   private async profileClient(url: string): Promise<ProfileClient> {
-    const client = await ProfileClient.discover(url, this.fetchImpl);
+    const client = await ProfileClient.discover(
+      url,
+      this.fetchImpl,
+      undefined,
+      {
+        allowCrossOrigin: true,
+      },
+    );
     this.requireAllowedOrigin(client.profilesUrl);
     return client;
   }
