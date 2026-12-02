@@ -153,14 +153,22 @@ fn is_disallowed_public_hostname(domain: &str) -> bool {
 /// Validates that `url` uses `https://`, carries no userinfo or fragment, and
 /// does not name a loopback, local-domain, or non-public IP literal destination.
 pub fn validate_public_https_url(url: &str) -> Result<url::Url> {
-    let parsed = url::Url::parse(url).map_err(|_| SdkError::PermissionDenied)?;
+    // Shape failures are `invalid_url` and non-public destinations are
+    // `permission_denied`, matching the TypeScript and Python SDKs.
+    let invalid_url = || {
+        SdkError::protocol(
+            "invalid_url",
+            "outbound public URL must be userinfo-free HTTPS without fragment",
+        )
+    };
+    let parsed = url::Url::parse(url).map_err(|_| invalid_url())?;
     if parsed.scheme() != "https"
         || !parsed.username().is_empty()
         || parsed.password().is_some()
         || parsed.fragment().is_some()
         || parsed.host().is_none()
     {
-        return Err(SdkError::PermissionDenied);
+        return Err(invalid_url());
     }
     match parsed.host() {
         Some(url::Host::Ipv4(v4)) if !is_public_ipv4(v4) => return Err(SdkError::PermissionDenied),
@@ -204,8 +212,10 @@ impl reqwest::dns::Resolve for PublicDnsResolver {
                 return Err(Box::new(SdkError::PermissionDenied)
                     as Box<dyn std::error::Error + Send + Sync>);
             }
-            let resolved: Vec<SocketAddr> = (host.as_str(), 0)
-                .to_socket_addrs()
+            // `lookup_host` runs getaddrinfo on tokio's blocking pool, so a slow
+            // resolver does not stall the async worker driving the request.
+            let resolved: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await
                 .map_err(|err| Box::new(err) as Box<dyn std::error::Error + Send + Sync>)?
                 .collect();
             if resolved.is_empty() || resolved.iter().any(|addr| !is_public_ip_addr(addr.ip())) {
@@ -219,9 +229,10 @@ impl reqwest::dns::Resolve for PublicDnsResolver {
 }
 
 /// Public-network egress policy: validates the HTTPS URL and resolves domain
-/// names to verify every returned address is globally routable. For rebinding-
-/// free pinning at socket connect time, pair with [`PublicDnsResolver`] (built
-/// into `*_public` constructors).
+/// names to verify every returned address is globally routable. The lookup is
+/// synchronous, so it blocks the calling thread; for rebinding-free, non-blocking
+/// checks at socket connect time use a client built with [`PublicDnsResolver`]
+/// (the `*_public` constructors do this and only check URLs up front).
 pub fn public_network_policy(url: &str) -> Result<()> {
     let parsed = validate_public_https_url(url)?;
     if matches!(parsed.host(), Some(url::Host::Domain(_))) {
@@ -240,6 +251,13 @@ pub fn public_network_policy(url: &str) -> Result<()> {
 
 pub(crate) fn public_network_policy_arc() -> NetworkPolicy {
     Arc::new(public_network_policy)
+}
+
+/// URL-only public policy for clients whose transport already uses
+/// [`PublicDnsResolver`]: the resolver checks every resolved address at connect
+/// time, so repeating a blocking DNS lookup per request would only stall the runtime.
+pub(crate) fn public_url_policy_arc() -> NetworkPolicy {
+    Arc::new(|url| validate_public_https_url(url).map(|_| ()))
 }
 
 pub(crate) fn default_http_client() -> reqwest::Client {
@@ -439,7 +457,8 @@ impl ProfileClient {
     pub fn new_public(base_url: impl Into<String>) -> Result<Self> {
         let base_url = base_url.into();
         validate_public_https_url(&base_url)?;
-        Ok(Self::with_client(base_url, public_https_client()?).with_public_network_policy())
+        Ok(Self::with_client(base_url, public_https_client()?)
+            .with_network_policy(public_url_policy_arc()))
     }
 
     pub fn with_client(base_url: impl Into<String>, inner: reqwest::Client) -> Self {
@@ -482,7 +501,7 @@ impl ProfileClient {
     pub async fn discover_public(origin: &str) -> Result<Self> {
         validate_public_https_url(origin)?;
         let inner = public_https_client()?;
-        let policy = public_network_policy_arc();
+        let policy = public_url_policy_arc();
         Ok(Self::discover_with_endpoint_policy(origin, inner, false, Some(policy)).await)
     }
 
@@ -695,7 +714,8 @@ impl DiscourseClient {
     pub fn new_public(base_url: impl Into<String>) -> Result<Self> {
         let base_url = base_url.into();
         validate_public_https_url(&base_url)?;
-        Ok(Self::with_client(base_url, public_https_client()?).with_public_network_policy())
+        Ok(Self::with_client(base_url, public_https_client()?)
+            .with_network_policy(public_url_policy_arc()))
     }
 
     pub fn with_client(base_url: impl Into<String>, inner: reqwest::Client) -> Self {
@@ -741,7 +761,7 @@ impl DiscourseClient {
     pub async fn discover_public(origin: &str) -> Result<Self> {
         validate_public_https_url(origin)?;
         let inner = public_https_client()?;
-        let policy = public_network_policy_arc();
+        let policy = public_url_policy_arc();
         let base = origin.trim_end_matches('/');
         Ok(
             match Self::from_discovery_with_policy(base, inner.clone(), false, Some(policy.clone()))
@@ -1168,7 +1188,8 @@ impl DelegationClient {
     pub fn new_public(base_url: impl Into<String>) -> Result<Self> {
         let base_url = base_url.into();
         validate_public_https_url(&base_url)?;
-        Ok(Self::with_client(base_url, public_https_client()?).with_public_network_policy())
+        Ok(Self::with_client(base_url, public_https_client()?)
+            .with_network_policy(public_url_policy_arc()))
     }
 
     pub fn with_client(base_url: impl Into<String>, inner: reqwest::Client) -> Self {
@@ -1212,7 +1233,7 @@ impl DelegationClient {
     pub async fn discover_public(origin: &str) -> Result<Self> {
         validate_public_https_url(origin)?;
         let inner = public_https_client()?;
-        Ok(Self::discover_with_policy(origin, inner, Some(public_network_policy_arc())).await)
+        Ok(Self::discover_with_policy(origin, inner, Some(public_url_policy_arc())).await)
     }
 
     pub async fn discover_with_client(origin: &str, inner: reqwest::Client) -> Self {
@@ -1674,7 +1695,8 @@ impl KnowledgeClient {
     pub fn new_public(origin: impl Into<String>) -> Result<Self> {
         let origin = origin.into();
         validate_public_https_url(&origin)?;
-        Ok(Self::with_client(origin, public_https_client()?)?.with_public_network_policy())
+        Ok(Self::with_client(origin, public_https_client()?)?
+            .with_network_policy(public_url_policy_arc()))
     }
 
     pub fn with_client(origin: impl Into<String>, inner: reqwest::Client) -> Result<Self> {

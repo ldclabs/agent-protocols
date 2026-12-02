@@ -45,7 +45,7 @@ impl MailClient {
                 .no_proxy()
                 .dns_resolver(Arc::new(crate::http_client::PublicDnsResolver)),
         )?
-        .with_public_network_policy())
+        .with_network_policy(crate::http_client::public_url_policy_arc()))
     }
     /// An isolated TLS trust store, useful for private relays and HTTPS tests.
     /// This deliberately accepts certificates rather than a preconfigured HTTP

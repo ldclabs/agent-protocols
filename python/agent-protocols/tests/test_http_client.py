@@ -591,10 +591,19 @@ class OutboundSecurityAndBoundaryTests(unittest.TestCase):
             f"https://{priv_a}/v1/profiles",
             "https://singlelabel/v1/profiles",
             "https://service.internal/v1/profiles",
+            # Legacy numeric IPv4 forms the resolver (and WHATWG URL parsing) accept.
+            "https://127.1/v1/profiles",
+            "https://0177.0.0.1/v1/profiles",
+            "https://0x7f.0.0.1/v1/profiles",
+            "https://10.1/v1/profiles",
         ):
             with self.assertRaises(AgentProtocolError) as err:
                 validate_public_https_url(bad)
             self.assertEqual(err.exception.code, "permission_denied")
+        with self.assertRaises(AgentProtocolError) as err:
+            validate_public_https_url("https://1.2.3.4.5/v1/profiles")
+        self.assertEqual(err.exception.code, "invalid_url")
+        self.assertTrue(public_network_policy("https://93.184.216.34.example/v1", resolve_dns=False))
 
     def test_size_caps_pagination_bounds_and_list_response_invariants(self):
         import ipaddress

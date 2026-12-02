@@ -12,7 +12,7 @@ categories = ["authentication", "api-bindings"]
 
 [features]
 default = []
-http-client = ["dep:reqwest"]
+http-client = ["dep:reqwest", "dep:tokio"]
 local-connector = ["http-client"]
 
 [dependencies]
@@ -28,6 +28,10 @@ sha3.workspace = true
 thiserror.workspace = true
 url.workspace = true
 reqwest = { workspace = true, optional = true }
+# Non-blocking DNS for `http_client::PublicDnsResolver`; reqwest already runs on tokio.
+tokio = { version = "1", optional = true, default-features = false, features = [
+  "net",
+] }
 hpke.workspace = true
 zeroize.workspace = true
 

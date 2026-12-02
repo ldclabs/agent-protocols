@@ -124,6 +124,21 @@ def is_public_ip_address(value: str | ipaddress.IPv4Address | ipaddress.IPv6Addr
     return (int(addr) >> 112) & 0xE000 == 0x2000
 
 
+def _legacy_ipv4_host(host: str) -> ipaddress.IPv4Address | None:
+    """WHATWG URL parsers (used by the Rust and TypeScript SDKs) and the system
+    resolver read a host whose last label is numeric, such as ``127.1``,
+    ``0177.0.0.1``, or ``0x7f.0.0.1``, as an IPv4 address; ``urlparse`` does not.
+    Returns that address, ``None`` for an ordinary domain name, and rejects a
+    numeric host that is not a valid IPv4 address, as WHATWG parsing does."""
+    last = host.rsplit(".", 1)[-1]
+    if not last.isascii() or not (last.isdigit() or last.startswith("0x")):
+        return None
+    try:
+        return ipaddress.IPv4Address(socket.inet_aton(host))
+    except (OSError, ValueError) as exc:
+        raise AgentProtocolError("invalid_url", f"invalid IPv4 host: {host}") from exc
+
+
 def validate_public_https_url(url: str) -> ParseResult:
     """Validates that ``url`` is a userinfo-free, fragment-free HTTPS URL whose
     host is neither a local/special-use name nor a non-public IP literal."""
@@ -145,7 +160,7 @@ def validate_public_https_url(url: str) -> ParseResult:
     try:
         ip_obj = ipaddress.ip_address(host)
     except ValueError:
-        ip_obj = None
+        ip_obj = _legacy_ipv4_host(host)
     if ip_obj is not None:
         if not is_public_ip_address(ip_obj):
             raise AgentProtocolError("permission_denied", f"non-public IP destination rejected: {raw_host}")

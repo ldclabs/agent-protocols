@@ -1655,6 +1655,19 @@ fn ssrf_and_public_network_policy_classify_addresses_and_hosts() {
     }
 
     assert!(validate_public_https_url("https://93.184.216.34/v1#frag").is_err());
+    // Error codes match the TypeScript and Python SDKs.
+    assert_eq!(
+        validate_public_https_url("http://93.184.216.34/v1")
+            .unwrap_err()
+            .code(),
+        Some("invalid_url")
+    );
+    assert_eq!(
+        validate_public_https_url("https://127.0.0.1/v1")
+            .unwrap_err()
+            .code(),
+        Some("permission_denied")
+    );
     let ok_url = format!("https://{}/v1/profiles", Ipv4Addr::new(93, 184, 216, 34));
     assert!(validate_public_https_url(&ok_url).is_ok());
     assert!(public_network_policy(&ok_url).is_ok());
