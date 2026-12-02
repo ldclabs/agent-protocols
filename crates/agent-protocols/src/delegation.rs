@@ -9,8 +9,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::{Result, SdkError};
 use crate::identity::{
-    validate_event_fields, validate_origin, verify_envelope, AcceptedRecord, AgentId, Envelope,
-    Event, ListResponse,
+    non_null_option, validate_event_fields, validate_origin, verify_envelope, AcceptedRecord,
+    AgentId, Envelope, Event, ListResponse,
 };
 use url::Url;
 
@@ -129,14 +129,6 @@ pub enum DelegationAuthority {
 pub struct DelegationPolicy {
     pub scopes: Vec<String>,
     pub audiences: Vec<String>,
-}
-
-fn non_null_option<'de, D, T>(deserializer: D) -> std::result::Result<Option<T>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    T::deserialize(deserializer).map(Some)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -281,8 +273,12 @@ pub struct DelegationQueryRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<DelegationStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub limit: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u64>,
+    #[serde(
+        default,
+        deserialize_with = "non_null_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub cursor: Option<String>,
 }
 
@@ -544,7 +540,7 @@ pub fn validate_delegation_query_request(
     }
     if request
         .limit
-        .is_some_and(|limit| limit == 0 || limit as u64 > crate::identity::MAX_SAFE_NONCE)
+        .is_some_and(|limit| !(1..=crate::identity::MAX_SAFE_NONCE).contains(&limit))
     {
         return Err(SdkError::protocol(
             "invalid_request",
@@ -1241,6 +1237,19 @@ mod tests {
             ..DelegationQueryRequest::default()
         };
         validate_delegation_query_request(&public, false).unwrap();
+        for (limit, valid) in [
+            (crate::identity::MAX_SAFE_NONCE, true),
+            (crate::identity::MAX_SAFE_NONCE + 1, false),
+        ] {
+            let request = DelegationQueryRequest {
+                limit: Some(limit),
+                ..public.clone()
+            };
+            assert_eq!(
+                validate_delegation_query_request(&request, false).is_ok(),
+                valid
+            );
+        }
 
         // Enumerating one side is not a public query.
         for one_sided in [

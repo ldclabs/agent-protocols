@@ -1271,7 +1271,7 @@ export function validateRoomPolicy(policy: RoomPolicy | undefined): void {
   const maxSpeakers = policy.max_speakers;
   if (
     maxSpeakers !== undefined &&
-    (!Number.isInteger(maxSpeakers) || maxSpeakers < 1)
+    (!Number.isSafeInteger(maxSpeakers) || maxSpeakers < 1)
   ) {
     throw protocolError(
       "invalid_event",
@@ -1751,6 +1751,7 @@ export class TypeRegistry {
   }
 
   define(def: TypeDef): void {
+    def = structuredClone(def);
     validateTypeDef(def);
     const existing = this.types.get(def.type);
     if (existing && existing.kind !== def.kind) {
@@ -1817,7 +1818,7 @@ export class TypeRegistry {
   }
 
   get(type: string): TypeDef | undefined {
-    return this.types.get(type);
+    return structuredClone(this.types.get(type));
   }
 
   has(type: string): boolean {
@@ -1829,7 +1830,7 @@ export class TypeRegistry {
   }
 
   definitions(): TypeDef[] {
-    return [...this.types.values()];
+    return structuredClone([...this.types.values()]);
   }
 
   /** Validates a custom event payload against the type's schema and status. */

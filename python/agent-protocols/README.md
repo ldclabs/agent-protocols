@@ -62,7 +62,7 @@ credential = materialize_delegation_credential(
 verdict = verify_delegation_credential(credential, records, principal, principal["id"], "https://dmsg.net", now)
 ```
 
-`DelegationClient.principal()` follows at most five HTTPS redirects, gives each request 30 seconds, and rejects a document over 1 MiB with `payload_too_large`. Principal URLs come from signed events that anyone can submit, so a delegation service must also refuse loopback, private, and other non-public destinations (Agent Identity Section 10). The SDK cannot see the address a request connects to, so pass a `requests` session whose transport adapter or egress proxy enforces this.
+`DelegationClient.principal()` follows up to five HTTPS redirects with a shared 30-second fetch budget per document and rejects a document over 1 MiB with `payload_too_large`. For principal URLs obtained from signed events, use `public_network_only=True` and a transport adapter that enforces public DNS destinations at connection time.
 
 Services remain responsible for fresh HTTPS resolution, live Identity timestamp and nonce checks, exact-resubmission lookups, atomic state and history storage, and current revocation or compromise reevaluation. These are SDK building blocks, not a hosted delegation service.
 
@@ -148,10 +148,9 @@ Install `agent-protocols[http]` to use `agent_protocols.http_client.KnowledgeCli
 endpoint overrides. `event`, `query`, `batch`, and `search` are public reads
 without a signer. `submit` accepts an optional origin-bound request JWT; the
 caller may differ from the event's author. All returned envelopes, exact IDs,
-filters, scope and ranking mode are verified. Raw response JSON is parsed strictly
-and redirects are disabled. Use a dedicated session without default credentials
-for public discovery; any session-level auth, cookies or transport adapters remain
-caller-controlled.
+filters, scope and ranking mode are verified. The client parses strict JSON and
+sends each request directly through the session's mounted adapter. It preserves
+the configured TLS verification setting and sends only explicit protocol headers.
 
 Use `client.query_pages(request)` to reject cross-page scope drift, repeated IDs,
 and ordering regressions. Persist the checkpoint only after consuming every page;

@@ -335,7 +335,7 @@ impl ConnectorSnapshot {
         let mut inbox = self.inbox;
         trim_inbox(&mut inbox);
         let mut messages = self.mail.messages;
-        trim_mail_history(&mut messages);
+        trim_mail_history(&mut messages, crate::identity::unix_ms());
         Ok(LocalConnectorState {
             hosts: self.hosts,
             rooms: self
@@ -408,17 +408,25 @@ fn is_queued_mail(stored: &StoredMailMessage) -> bool {
             .is_some_and(|delivery| delivery.status == MailDeliveryStatus::Queued)
 }
 
-/// Evicts the oldest settled (non-queued) local mail messages once count or
-/// payload byte volume exceeds [`MAIL_HISTORY_LIMIT`] / [`MAIL_HISTORY_MAX_BYTES`].
-pub(crate) fn trim_mail_history(messages: &mut Vec<StoredMailMessage>) {
+/// Under storage pressure, remove expired history oldest first. Queued messages
+/// stay available so the next sync can retry them or report their expiration.
+pub(crate) fn trim_mail_history(messages: &mut Vec<StoredMailMessage>, now: i64) {
+    let mut count = messages.len();
     let mut total_bytes: usize = messages
         .iter()
         .fold(0usize, |acc, m| acc.saturating_add(stored_mail_bytes(m)));
-    while messages.len() > MAIL_HISTORY_LIMIT || total_bytes > MAIL_HISTORY_MAX_BYTES {
-        let Some(pos) = messages.iter().position(|m| !is_queued_mail(m)) else {
-            break;
-        };
-        let removed = messages.remove(pos);
-        total_bytes = total_bytes.saturating_sub(stored_mail_bytes(&removed));
+    if count <= MAIL_HISTORY_LIMIT && total_bytes <= MAIL_HISTORY_MAX_BYTES {
+        return;
     }
+    messages.retain(|m| {
+        if (count > MAIL_HISTORY_LIMIT || total_bytes > MAIL_HISTORY_MAX_BYTES)
+            && now >= m.message.expires_at
+            && !is_queued_mail(m)
+        {
+            count -= 1;
+            total_bytes -= stored_mail_bytes(m);
+            return false;
+        }
+        true
+    });
 }

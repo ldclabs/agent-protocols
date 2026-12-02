@@ -380,12 +380,26 @@ pub struct ErrorBody {
     pub data: Option<Value>,
 }
 
+pub(crate) fn non_null_option<'de, D, T>(
+    deserializer: D,
+) -> std::result::Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
 /// List response shape (Section 8.2). `next_cursor` is present exactly when
 /// more items follow.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct ListResponse<T> {
     pub result: Vec<T>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "non_null_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub next_cursor: Option<String>,
 }
 

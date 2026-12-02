@@ -291,7 +291,7 @@ def validate_delegation_query_request(
     limit = request.get("limit")
     if limit is not None and (type(limit) is not int or limit < 1 or limit > 2**53 - 1):
         raise AgentProtocolError("invalid_request", "limit must be a positive integer")
-    if request.get("cursor") is not None and (not isinstance(request["cursor"], str) or not request["cursor"]):
+    if "cursor" in request and (not isinstance(request["cursor"], str) or not request["cursor"]):
         raise AgentProtocolError("invalid_request", "cursor must be a non-empty string")
 
 

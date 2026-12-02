@@ -1,6 +1,6 @@
 {
   "name": "agent-protocols",
-  "version": "0.13.0",
+  "version": "0.14.0",
   "description": "TypeScript SDK for Agent Identity, Agent Profile, Agent Delegation, Agent Discourse, Agent Knowledge, and Agent Mail protocols",
   "type": "module",
   "license": "MIT",
@@ -62,16 +62,16 @@
     "test": "node --import tsx --test src/*.test.ts"
   },
   "dependencies": {
-    "@cfworker/json-schema": "^4.1.1",
-    "@hpke/chacha20poly1305": "^1.8.0",
-    "@hpke/core": "^1.9.0",
-    "@hpke/dhkem-x25519": "^1.8.0",
+    "@cfworker/json-schema": "^4.1.7",
+    "@hpke/chacha20poly1305": "^1.8.1",
+    "@hpke/core": "^1.10.1",
+    "@hpke/dhkem-x25519": "^1.8.1",
     "@noble/hashes": "^2.4.0",
-    "canonicalize": "^4.0.0",
+    "canonicalize": "^5.1.0",
     "tweetnacl": "^1.0.3"
   },
   "devDependencies": {
-    "@types/node": "^26.6.3",
+    "@types/node": "^26.6.11",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2"
   }

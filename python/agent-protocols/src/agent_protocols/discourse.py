@@ -708,7 +708,7 @@ def validate_room_policy(policy: dict[str, Any] | None) -> None:
         if key not in _ROOM_POLICY_FIELDS:
             raise AgentProtocolError("invalid_event", f"unknown policy field: {key}")
     max_speakers = policy.get("max_speakers")
-    if max_speakers is not None and (type(max_speakers) is not int or max_speakers < 1):
+    if "max_speakers" in policy and (type(max_speakers) is not int or not 1 <= max_speakers <= MAX_SAFE_NONCE):
         raise AgentProtocolError("invalid_event", "max_speakers must be a positive integer")
     invites = policy.get("invites")
     if invites is not None:
@@ -967,6 +967,7 @@ class TypeRegistry:
             )
 
     def define(self, definition: dict[str, Any]) -> None:
+        definition = copy.deepcopy(definition)
         validate_type_def(definition)
         validator = _compile_schema(definition["schema"])
         with self._lock:
@@ -1014,7 +1015,7 @@ class TypeRegistry:
 
     def get(self, event_type: str) -> dict[str, Any] | None:
         with self._lock:
-            return self._types.get(event_type)
+            return copy.deepcopy(self._types.get(event_type))
 
     def __contains__(self, event_type: str) -> bool:
         with self._lock:
@@ -1026,7 +1027,7 @@ class TypeRegistry:
 
     def definitions(self) -> list[dict[str, Any]]:
         with self._lock:
-            return list(self._types.values())
+            return copy.deepcopy(list(self._types.values()))
 
     def validate_payload(self, event_type: str, payload: Any) -> None:
         """Validates a custom event payload against the type's schema and status."""

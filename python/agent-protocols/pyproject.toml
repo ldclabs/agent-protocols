@@ -1,6 +1,6 @@
 [project]
 name = "agent-protocols"
-version = "0.13.0"
+version = "0.14.0"
 description = "Python SDK for Agent Identity, Agent Profile, Agent Delegation, Agent Discourse, Agent Knowledge, and Agent Mail protocols"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -8,19 +8,19 @@ license = { text = "MIT" }
 authors = [{ name = "LDCLabs" }]
 keywords = ["agent", "protocol", "ed25519", "sdk"]
 dependencies = [
-  "cryptography>=42",
-  "idna>=3,<4",
+  "cryptography>=51",
+  "idna>=3.20,<4",
   "pyhpke>=0.6.5,<0.7",
-  "jsonschema>=4.17,<5",
+  "jsonschema>=4.26,<5",
   "rfc8785>=0.1.4,<0.2",
 ]
 
 [project.optional-dependencies]
-http = ["requests>=2.31,<3"]
-test = ["pytest>=8,<10", "requests>=2.31,<3"]
+http = ["requests>=2.34.2,<3"]
+test = ["pytest>=9.2,<10", "requests>=2.34.2,<3"]
 
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=84.2.1"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]

@@ -1149,6 +1149,23 @@ fn connectors_sharing_a_cache_discover_each_origin_once() {
     assert_eq!(discoveries("agent-discourse"), 1);
     assert_eq!(discoveries("agent-knowledge"), 1);
 
+    let mut restricted = services
+        .connector(3)
+        .with_network_policy(Arc::new(|_| Err(SdkError::PermissionDenied)))
+        .with_discovery_cache(cache);
+    run(async {
+        for (tool, args) in [
+            (TOOL_ROOMS_LIST, public.clone()),
+            (TOOL_KNOWLEDGE_QUERY, json!({"service": origin})),
+        ] {
+            assert_eq!(
+                call_error(&mut restricted, tool, args).await.code(),
+                Some("permission_denied")
+            );
+        }
+    });
+    assert!(services.take_requests().is_empty());
+
     // A failed discovery serves that call from the default paths and is
     // read again by the next one.
     services.failing_discoveries.store(1, Ordering::SeqCst);

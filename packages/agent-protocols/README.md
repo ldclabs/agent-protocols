@@ -64,7 +64,7 @@ const credential = materializeDelegationCredential(envelope, { acceptedAt, previ
 const verdict = verifyDelegationCredential(credential, records, principal, principal.id, "https://dmsg.net", Date.now());
 ```
 
-`DelegationClient.principal()` follows at most five HTTPS redirects, gives each request 30 seconds, and rejects a document over 1 MiB with `payload_too_large`. Principal URLs come from signed events that anyone can submit, so a delegation service must also refuse loopback, private, and other non-public destinations (Agent Identity Section 10). The SDK cannot see the address a request connects to, so pass a `fetch` whose egress policy enforces this.
+`DelegationClient.principal()` follows up to five HTTPS redirects within a 30-second fetch budget per document and rejects a document over 1 MiB with `payload_too_large`. For principal URLs obtained from signed events, use `publicNetworkOnly` and a fetch transport that enforces public DNS destinations at connection time. Injected fetch functions receive the same timeout, redirect and credential settings as the default transport.
 
 `DelegationClient.delegationEvent(id, eventId)` reads one accepted record from a service that supports Section 9.3 and checks both returned IDs. Pass the grant record and a freshly resolved principal document to `verifyDelegationCredential`.
 

@@ -32,7 +32,8 @@ from agent_protocols.discourse import _compile_schema
 def test_pep561_py_typed_marker_and_top_level_exports():
     pkg_dir = Path(agent_protocols.__file__).resolve().parent
     assert (pkg_dir / "py.typed").is_file()
-    assert agent_protocols.__version__ == "0.13.0"
+    manifest = Path(__file__).resolve().parents[1] / "pyproject.toml"
+    assert f'version = "{agent_protocols.__version__}"' in manifest.read_text().splitlines()
     for symbol in agent_protocols.__all__:
         assert hasattr(agent_protocols, symbol), f"missing exported symbol: {symbol}"
     for required in (
@@ -64,6 +65,13 @@ def test_schema_validator_cache_reuses_compiled_instance():
         "type": "object",
     }
     assert _compile_schema(schema_a) is _compile_schema(schema_b)
+
+    definition = {"type": "report.note", "kind": "message", "title": "Report", "schema": schema_a}
+    registry = TypeRegistry.from_declarations([definition])
+    schema_a["required"].clear()
+    registry.get("report.note")["schema"]["required"].clear()
+    registry.definitions()[0]["schema"]["required"].clear()
+    assert registry.get("report.note")["schema"]["required"] == ["summary"]
 
 
 def test_multithreaded_nonce_profile_registry_knowledge_and_mail_safety():

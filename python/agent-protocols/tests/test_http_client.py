@@ -52,11 +52,11 @@ class FakeSession:
         self.calls.append(("GET", url, headers, None))
         return self._responses.pop(0)
 
-    def post(self, url, json=None, headers=None):
+    def post(self, url, json=None, headers=None, **kwargs):
         self.calls.append(("POST", url, headers, json))
         return self._responses.pop(0)
 
-    def put(self, url, json=None, headers=None):
+    def put(self, url, json=None, headers=None, **kwargs):
         self.calls.append(("PUT", url, headers, json))
         return self._responses.pop(0)
 
@@ -144,22 +144,22 @@ class DiscourseClientTests(unittest.TestCase):
         self.assertEqual(urls[2], "https://api.example.com/v1/rooms/room1")
         # The signed join request authenticates the applicant; no JWT is sent.
         self.assertEqual(urls[3], "https://api.example.com/v1/rooms/room1/join-requests")
-        self.assertIsNone(session.calls[3][2])
+        self.assertNotIn("Authorization", session.calls[3][2])
         self.assertEqual(session.calls[3][3], envelope)
         self.assertEqual(
             urls[4], "https://api.example.com/v1/rooms/room1/join-requests/req1"
         )
-        self.assertEqual(session.calls[4][2], {"Authorization": "Bearer jwt-b"})
+        self.assertEqual(session.calls[4][2].get("Authorization"), "Bearer jwt-b")
         self.assertEqual(urls[5], "https://api.example.com/v1/rooms/room1/join-requests?status=pending")
-        self.assertEqual(session.calls[5][2], {"Authorization": "Bearer jwt-c"})
+        self.assertEqual(session.calls[5][2].get("Authorization"), "Bearer jwt-c")
         # plain reads carry no auth header
-        self.assertIsNone(session.calls[2][2])
+        self.assertNotIn("Authorization", session.calls[2][2])
         self.assertEqual(urls[9], "https://api.example.com/v1/rooms/room1/events")
         self.assertEqual(
             urls[10],
             "https://api.example.com/v1/rooms/room1/events?after_seq=7&limit=10&cursor=a%20b",
         )
-        self.assertEqual(session.calls[10][2], {"Authorization": "Bearer jwt-d"})
+        self.assertEqual(session.calls[10][2].get("Authorization"), "Bearer jwt-d")
         self.assertEqual(urls[11], "https://api.example.com/v1/rooms/room1/archive")
 
     def test_sse_events_url_method(self):
@@ -193,12 +193,12 @@ class DiscourseClientTests(unittest.TestCase):
             "https://api.example.com/v1/rooms?status=active&tag=code%20review&starts_after=10&ends_before=20&limit=5&cursor=next%20page",
         )
         self.assertEqual(urls[1], "https://api.example.com/v1/me/rooms")
-        self.assertEqual(session.calls[1][2], {"Authorization": "Bearer jwt-me"})
+        self.assertEqual(session.calls[1][2].get("Authorization"), "Bearer jwt-me")
         self.assertEqual(urls[2], "https://api.example.com/v1/rooms/room1/agent-status")
-        self.assertEqual(session.calls[2][2], {"Authorization": "Bearer jwt-statuses"})
+        self.assertEqual(session.calls[2][2].get("Authorization"), "Bearer jwt-statuses")
         self.assertEqual(urls[3], f"https://api.example.com/v1/rooms/room1/agent-status/{AGENT_ID}")
         self.assertEqual(session.calls[4][0], "PUT")
-        self.assertEqual(session.calls[4][2], {"Authorization": "Bearer jwt-set"})
+        self.assertEqual(session.calls[4][2].get("Authorization"), "Bearer jwt-set")
         self.assertEqual(session.calls[4][3], {"state": "idle", "expires_at": 2})
 
 
@@ -335,7 +335,7 @@ class DelegationClientTests(unittest.TestCase):
 
         client.query_delegations({"subject": AGENT_ID}, "jwt-enumerate")
         self.assertEqual(session.calls[0][1], "https://api.al.ink/v1/delegations/query")
-        self.assertEqual(session.calls[0][2], {"Authorization": "Bearer jwt-enumerate"})
+        self.assertEqual(session.calls[0][2].get("Authorization"), "Bearer jwt-enumerate")
 
         # A principal-anchored query goes to the endpoint the principal names.
         client.query_delegations_at(
@@ -441,7 +441,8 @@ class DiscourseDiscoveryTests(unittest.TestCase):
         ])
         self.assertEqual(ProfileClient.discover(origin, session).profiles_url, f"{origin}/v1/profiles")
         DiscourseClient.discover(origin, session).my_rooms("jwt")
-        self.assertEqual(session.calls[2][1:3], (f"{origin}/v1/me/rooms", {"Authorization": "Bearer jwt"}))
+        self.assertEqual(session.calls[2][1], f"{origin}/v1/me/rooms")
+        self.assertEqual(session.calls[2][2].get("Authorization"), "Bearer jwt")
 
         explicit = DiscourseClient(origin, session, {"rooms": f"{other}/rooms"})
         with self.assertRaises(AgentProtocolError) as error:
@@ -562,6 +563,37 @@ class DelegationResolutionRevisionTests(unittest.TestCase):
 
 
 class OutboundSecurityAndBoundaryTests(unittest.TestCase):
+    def test_session_defaults_stay_out_of_protocol_requests(self):
+        import requests
+
+        session = requests.Session()
+        session.headers["X-Local-Only"] = "test-marker"
+        session.params["local"] = "marker"
+        session.cookies.set("local", "marker")
+        with mock.patch.object(session.get_adapter(PRINCIPAL_ID), "send",
+                               return_value=FakeResponse(PRINCIPAL_DOCUMENT)) as send:
+            DelegationClient(PRINCIPAL_ID, session).principal()
+            request = send.call_args.args[0]
+            self.assertEqual(request.url, PRINCIPAL_ID)
+            self.assertFalse({"X-Local-Only", "Cookie", "Authorization"} & set(request.headers))
+            self.assertEqual(send.call_args.kwargs["proxies"], {})
+            self.assertTrue(send.call_args.kwargs["stream"])
+
+        with mock.patch.object(session, "send", return_value=FakeResponse(PRINCIPAL_DOCUMENT)) as custom_send:
+            DelegationClient(PRINCIPAL_ID, session).principal()
+            self.assertEqual(custom_send.call_args.args[0].url, PRINCIPAL_ID)
+            self.assertFalse(custom_send.call_args.kwargs["allow_redirects"])
+
+    def test_oversized_content_length_closes_without_reading(self):
+        response = FakeResponse({}, headers={"Content-Length": "65"})
+        response.iter_content = mock.Mock(side_effect=AssertionError("body should not be read"))
+        response.close = mock.Mock()
+        client = ProfileClient("https://api.example.com", FakeSession([response]), max_response_bytes=64)
+        with self.assertRaises(AgentProtocolError) as err:
+            client.get_profile(AGENT_ID)
+        self.assertEqual(err.exception.code, "payload_too_large")
+        response.close.assert_called_once()
+
     def test_ip_classifier_and_public_network_policy(self):
         import ipaddress
 
@@ -604,6 +636,14 @@ class OutboundSecurityAndBoundaryTests(unittest.TestCase):
             validate_public_https_url("https://1.2.3.4.5/v1/profiles")
         self.assertEqual(err.exception.code, "invalid_url")
         self.assertTrue(public_network_policy("https://93.184.216.34.example/v1", resolve_dns=False))
+        self.assertTrue(validate_public_https_url("https://例子.example/test"))
+        with self.assertRaises(AgentProtocolError) as err:
+            validate_public_https_url("https://service.ｉｎｔｅｒｎａｌ/test")
+        self.assertEqual(err.exception.code, "permission_denied")
+        for bad in ("https://[bad", "https://service.example:abc", "https://service.example/#"):
+            with self.assertRaises(AgentProtocolError) as err:
+                validate_public_https_url(bad)
+            self.assertEqual(err.exception.code, "invalid_url")
 
     def test_size_caps_pagination_bounds_and_list_response_invariants(self):
         import ipaddress
@@ -659,6 +699,7 @@ class OutboundSecurityAndBoundaryTests(unittest.TestCase):
         for call in (
             lambda: ProfileClient("https://api.example.com", session=FakeSession([bad_page])).profile_events(AGENT_ID),
             lambda: DiscourseClient("https://api.example.com", session=FakeSession([bad_page])).public_rooms(),
+            lambda: DiscourseClient("https://api.example.com", session=FakeSession([bad_page])).agent_statuses("room1"),
             lambda: DelegationClient("https://api.example.com", session=FakeSession([bad_page])).delegation_events("del_1"),
         ):
             with self.assertRaises(AgentProtocolError) as err:

@@ -830,6 +830,11 @@ test("enforces closed Discourse payload shapes and even-backslash end anchors", 
   ]);
   reg1.validatePayload("x.mut", { a: "ok" });
   mutableSchema.properties = { a: { type: "integer" } };
+  reg1.get("x.mut")!.schema.properties = {};
+  reg1.definitions()[0].schema.properties = {};
+  assert.deepEqual(reg1.get("x.mut")!.schema.properties, {
+    a: { type: "string" },
+  });
   const reg2 = TypeRegistry.fromDeclarations([
     { type: "x.mut", kind: "message", title: "Mut", schema: mutableSchema },
   ]);

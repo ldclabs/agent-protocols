@@ -422,7 +422,7 @@ impl LocalConnector {
         };
         let view = mail_message_view(&stored, false);
         self.state.mail.messages.push(stored);
-        state::trim_mail_history(&mut self.state.mail.messages);
+        state::trim_mail_history(&mut self.state.mail.messages, now);
         Ok(json!({ "status": status, "message": view }))
     }
 
@@ -892,7 +892,6 @@ impl LocalConnector {
         let view = mail_message_view(&stored, false);
         self.insert_inbox(mail_inbox_item(&stored.message, now));
         self.state.mail.messages.push(stored);
-        state::trim_mail_history(&mut self.state.mail.messages);
         Disposition::Stored(Box::new(view))
     }
 
@@ -937,7 +936,6 @@ impl LocalConnector {
         let _ = mail.pins.prune(now);
         mail.messages
             .retain(|stored| now < stored.message.expires_at);
-        state::trim_mail_history(&mut mail.messages);
     }
 
     fn reply_parent(&self, message_id: &str, to: Option<&str>) -> Result<MessagePayload> {

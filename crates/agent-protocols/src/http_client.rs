@@ -262,6 +262,7 @@ pub(crate) fn public_url_policy_arc() -> NetworkPolicy {
 
 pub(crate) fn default_http_client() -> reqwest::Client {
     reqwest::Client::builder()
+        .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(DEFAULT_HTTP_TIMEOUT)
         .build()
@@ -299,7 +300,9 @@ fn validate_limit_arg(bytes: usize) -> Result<usize> {
 }
 
 fn validate_pagination_args(limit: Option<usize>, cursor: Option<&str>) -> Result<()> {
-    if limit == Some(0) || cursor == Some("") {
+    if limit.is_some_and(|n| n == 0 || n as u64 > crate::identity::MAX_SAFE_NONCE)
+        || cursor == Some("")
+    {
         return Err(SdkError::protocol(
             "invalid_request",
             "pagination requires a positive limit and non-empty cursor",
@@ -359,7 +362,7 @@ pub(crate) fn decode_json<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
     let text = std::str::from_utf8(bytes)
         .map_err(|_| SdkError::protocol("invalid_event", "response is not UTF-8"))?;
     let value = crate::identity::parse_strict_json(text)?;
-    Ok(serde_json::from_value(value)?)
+    serde_json::from_value(value).map_err(|e| SdkError::protocol("invalid_response", e.to_string()))
 }
 
 fn max_seen_nonce(response: &reqwest::Response) -> Option<String> {
@@ -640,7 +643,8 @@ impl ProfileClient {
                 "profile batch response must not contain next_cursor",
             ));
         }
-        Ok(serde_json::from_value(response)?)
+        serde_json::from_value(response)
+            .map_err(|e| SdkError::protocol("invalid_response", e.to_string()))
     }
 
     pub async fn profile_events(
@@ -1025,12 +1029,15 @@ impl DiscourseClient {
         room_id: &str,
         jwt: Option<&str>,
     ) -> Result<AgentStatusListResponse> {
-        self.send_with_jwt(
-            self.inner
-                .get(format!("{}/agent-status", self.room_url(room_id))),
-            jwt,
-        )
-        .await
+        let page = self
+            .send_with_jwt(
+                self.inner
+                    .get(format!("{}/agent-status", self.room_url(room_id))),
+                jwt,
+            )
+            .await?;
+        validate_list_response(&page)?;
+        Ok(page)
     }
 
     pub async fn agent_status(

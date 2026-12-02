@@ -1941,6 +1941,16 @@ test("connectors sharing a discovery cache discover each host once, and again af
   const shared = new DiscoveryCache();
   await listRooms(shared);
   await listRooms(shared);
+  const restricted = new LocalConnector(signer(1), {
+    fetchImpl,
+    discoveryCache: shared,
+    allowUrl: () => false,
+  });
+  restricted.addHost({ host: HOST, allowed: true, features: [] });
+  await assert.rejects(
+    restricted.callTool(TOOL_ROOMS_LIST, { scope: "public", host: HOST }),
+    { code: "permission_denied" },
+  );
   assert.deepEqual(calls, [
     "/.well-known/agent-discourse",
     "/adp/rooms",

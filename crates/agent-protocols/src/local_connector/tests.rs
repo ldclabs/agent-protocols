@@ -1404,7 +1404,7 @@ fn pack_imports_materialize_registered_packs_into_room_types() {
 }
 
 #[test]
-fn mail_history_trim_bounds_settled_messages_and_preserves_queued_mail() {
+fn mail_history_trim_keeps_unexpired_messages_and_queued_mail() {
     let owner = signer(1);
     let peer = signer(2);
     let mut messages = Vec::new();
@@ -1457,7 +1457,10 @@ fn mail_history_trim_bounds_settled_messages_and_preserves_queued_mail() {
             delivery: None,
         });
     }
-    crate::local_connector::state::trim_mail_history(&mut messages);
+    let original_count = messages.len();
+    crate::local_connector::state::trim_mail_history(&mut messages, 899_999);
+    assert_eq!(messages.len(), original_count);
+    crate::local_connector::state::trim_mail_history(&mut messages, 900_000);
     assert_eq!(messages.len(), crate::local_connector::MAIL_HISTORY_LIMIT);
     assert_eq!(messages[0].message.subject.as_deref(), Some("queued"));
     assert_eq!(

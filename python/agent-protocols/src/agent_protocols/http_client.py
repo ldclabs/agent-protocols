@@ -131,7 +131,8 @@ def _legacy_ipv4_host(host: str) -> ipaddress.IPv4Address | None:
     Returns that address, ``None`` for an ordinary domain name, and rejects a
     numeric host that is not a valid IPv4 address, as WHATWG parsing does."""
     last = host.rsplit(".", 1)[-1]
-    if not last.isascii() or not (last.isdigit() or last.startswith("0x")):
+    hex_number = last.startswith("0x") and all(c in "0123456789abcdef" for c in last[2:])
+    if not last.isascii() or not (last.isdigit() or hex_number):
         return None
     try:
         return ipaddress.IPv4Address(socket.inet_aton(host))
@@ -139,22 +140,27 @@ def _legacy_ipv4_host(host: str) -> ipaddress.IPv4Address | None:
         raise AgentProtocolError("invalid_url", f"invalid IPv4 host: {host}") from exc
 
 
+def _parse_outbound_url(url: str) -> ParseResult:
+    try:
+        parsed = urlparse(url)
+        if (parsed.scheme in ("https", "http") and parsed.hostname
+                and parsed.username is None and parsed.password is None and "#" not in url):
+            _ = parsed.port  # urllib checks the port when accessed.
+            return parsed
+    except (ValueError, TypeError):
+        pass
+    raise AgentProtocolError("invalid_url", "request URL must be userinfo-free HTTP(S) without fragment")
+
+
 def validate_public_https_url(url: str) -> ParseResult:
-    """Validates that ``url`` is a userinfo-free, fragment-free HTTPS URL whose
-    host is neither a local/special-use name nor a non-public IP literal."""
-    parsed = urlparse(url)
-    if (
-        parsed.scheme != "https"
-        or not parsed.hostname
-        or parsed.username is not None
-        or parsed.password is not None
-        or parsed.fragment
-    ):
-        raise AgentProtocolError("invalid_url", "outbound public URL must be userinfo-free HTTPS without fragment")
+    """Validates the HTTPS URL and its IDNA-normalized public destination."""
+    parsed = _parse_outbound_url(url)
+    if parsed.scheme != "https":
+        raise AgentProtocolError("invalid_url", "outbound public URL must use HTTPS")
     raw_host = parsed.hostname
     if "%" in raw_host:
         raise AgentProtocolError("permission_denied", f"non-public IP destination rejected: {raw_host}")
-    host = raw_host.lower().rstrip(".")
+    host = urlparse(service_origin(url)).hostname.rstrip(".")
     if not host:
         raise AgentProtocolError("permission_denied", "empty destination host")
     try:
@@ -208,24 +214,32 @@ def _check_outbound_url(
     public_network_only: bool = False,
     network_policy: Callable[[str], Any] | None = None,
 ) -> ParseResult:
-    parsed = urlparse(url)
-    if (
-        parsed.scheme not in ("https", "http")
-        or not parsed.hostname
-        or parsed.username is not None
-        or parsed.password is not None
-        or parsed.fragment
-    ):
-        raise AgentProtocolError("invalid_url", "request URL must be userinfo-free HTTP(S) without fragment")
-    if public_network_only:
-        validate_public_https_url(url)
+    parsed = validate_public_https_url(url) if public_network_only else _parse_outbound_url(url)
     if network_policy is not None and not network_policy(url):
         raise AgentProtocolError("permission_denied", "URL denied by local network policy")
     return parsed
 
 
-def _is_real_requests_session(session: Any) -> bool:
-    return hasattr(session, "adapters") and callable(getattr(session, "send", None))
+def _send_prepared(session: Any, prepared: Any, timeout: float, verify: Any = True) -> Any:
+    options = dict(stream=True, timeout=timeout, verify=verify, cert=None, proxies={})
+    send = session.send
+    if getattr(send, "__func__", None) is requests.Session.send:
+        # Session.send prepares the next redirect and consumes its body even
+        # with allow_redirects=False. The mounted adapter sends just this hop.
+        return session.get_adapter(prepared.url).send(prepared, **options)
+    return send(prepared, allow_redirects=False, **options)
+
+
+def _send_request(session: Any, method: str, url: str, *, timeout: float,
+                  headers: dict[str, str] | None = None, json_body: Any = None) -> Any:
+    headers = {"Accept": "application/json", **(headers or {})}
+    if requests is not None and isinstance(session, requests.Session):
+        prepared = requests.Request(method, url, headers=headers, json=json_body).prepare()
+        return _send_prepared(session, prepared, timeout, verify=session.verify)
+    kwargs = {"headers": headers, "allow_redirects": False, "timeout": timeout, "stream": True}
+    if json_body is not None:
+        kwargs["json"] = json_body
+    return getattr(session, method.lower())(url, **kwargs)
 
 
 def _header_get(headers: Any, name: str) -> str | None:
@@ -275,18 +289,18 @@ def _safe_close(response: Any) -> None:
 def _read_bounded_bytes(response: Any, limit: int, deadline: float | None = None) -> bytes:
     headers = getattr(response, "headers", None) or {}
     declared = _header_get(headers, "Content-Length")
-    if declared is not None:
-        try:
-            if int(declared) > limit:
-                raise AgentProtocolError("payload_too_large", f"response exceeds {limit} bytes")
-        except ValueError:
-            pass
     iter_content = getattr(response, "iter_content", None)
     has_live_stream = (
         callable(iter_content)
         and (not hasattr(response, "raw") or getattr(response, "raw", None) is not None)
     )
     try:
+        try:
+            declared_bytes = int(declared) if declared is not None else 0
+        except (ValueError, TypeError):
+            declared_bytes = 0
+        if declared_bytes > limit:
+            raise AgentProtocolError("payload_too_large", f"response exceeds {limit} bytes")
         if has_live_stream:
             chunks, count = [], 0
             for chunk in iter_content(chunk_size=65536):
@@ -337,35 +351,7 @@ def _session_request(
 ) -> Any:
     _check_outbound_url(url, public_network_only=public_network_only, network_policy=network_policy)
     deadline = time.monotonic() + timeout
-    if _is_real_requests_session(session):
-        req_headers = {"Accept": "application/json"}
-        if headers:
-            req_headers.update(headers)
-        kwargs: dict[str, Any] = {
-            "headers": req_headers,
-            "allow_redirects": False,
-            "timeout": timeout,
-            "stream": True,
-        }
-        if json_body is not None:
-            kwargs["json"] = json_body
-        response = getattr(session, method.lower())(url, **kwargs)
-    elif method == "GET":
-        response = session.get(url, headers=headers) if headers is not None else session.get(url)
-    elif method == "POST":
-        response = (
-            session.post(url, json=json_body, headers=headers)
-            if headers is not None
-            else session.post(url, json=json_body)
-        )
-    elif method == "PUT":
-        response = (
-            session.put(url, json=json_body, headers=headers)
-            if headers is not None
-            else session.put(url, json=json_body)
-        )
-    else:  # pragma: no cover
-        raise ValueError(f"unsupported method: {method}")
+    response = _send_request(session, method, url, headers=headers, json_body=json_body, timeout=timeout)
     status = getattr(response, "status_code", 200)
     resp_headers = getattr(response, "headers", None) or {}
     if getattr(response, "is_redirect", False) or (
@@ -392,16 +378,7 @@ def _read_discovery(
     url = f"{base}/.well-known/{name}"
     _check_outbound_url(url, public_network_only=public_network_only, network_policy=network_policy)
     deadline = time.monotonic() + timeout
-    if _is_real_requests_session(session):
-        response = session.get(
-            url,
-            headers={"Accept": "application/json"},
-            allow_redirects=False,
-            timeout=timeout,
-            stream=True,
-        )
-    else:
-        response = session.get(url)
+    response = _send_request(session, "GET", url, timeout=timeout)
     expected_origin = service_origin(base)
     response_url = getattr(response, "url", None)
     if response_url and service_origin(response_url) != expected_origin:
@@ -752,7 +729,9 @@ class DiscourseClient:
         return page
 
     def agent_statuses(self, room_id: str, jwt: str | None = None) -> dict[str, Any]:
-        return self._get(f"{self.rooms_url}/{room_id}/agent-status", jwt=jwt)
+        page = self._get(f"{self.rooms_url}/{room_id}/agent-status", jwt=jwt)
+        validate_list_response(page)
+        return page
 
     def agent_status(self, room_id: str, agent_id: AgentId, jwt: str | None = None) -> dict[str, Any]:
         return self._get(f"{self.rooms_url}/{room_id}/agent-status/{agent_id}", jwt=jwt)
@@ -1012,13 +991,7 @@ class DelegationClient:
                 public_network_only=self.public_network_only,
                 network_policy=self.network_policy,
             )
-            response = self.session.get(
-                url,
-                headers={"Accept": "application/json"},
-                allow_redirects=False,
-                timeout=hop_timeout,
-                stream=True,
-            )
+            response = _send_request(self.session, "GET", url, timeout=hop_timeout)
             if 300 <= getattr(response, "status_code", 200) < 400:
                 response.close()
                 location = _header_get(getattr(response, "headers", None) or {}, "Location")
@@ -1075,8 +1048,7 @@ class KnowledgeClient:
 
     Discovery endpoints override the recommended paths. Requests never follow
     redirects, so a peer or redirect cannot receive a query, envelope, or JWT.
-    Public reads never attach an SDK Authorization header; use a dedicated
-    session without default credentials for public discovery.
+    Only authenticated submissions carry an Authorization header.
     """
     def __init__(
         self,
@@ -1152,18 +1124,12 @@ class KnowledgeClient:
             public_network_only=self.public_network_only,
             network_policy=self.network_policy,
         )
-        # requests uses None to suppress a session-level default Authorization.
-        headers: dict[str, Any] = {'Authorization': None}
+        headers: dict[str, str] = {}
         if jwt is not None:
             verify_request_jwt(jwt, audience=self.base_url)
             headers['Authorization'] = 'Bearer ' + jwt
-        kwargs: dict[str, Any] = {'headers': headers, 'allow_redirects': False, 'timeout': self.timeout}
-        if _is_real_requests_session(self.session):
-            kwargs['stream'] = True
-        if body is not None:
-            kwargs['json'] = body
         deadline = time.monotonic() + self.timeout
-        response = getattr(self.session, method.lower())(url, **kwargs)
+        response = _send_request(self.session, method, url, headers=headers, json_body=body, timeout=self.timeout)
         final_url = getattr(response, 'url', None)
         if final_url:
             try:
@@ -1272,7 +1238,7 @@ class MailClient:
 
     Delivery is sender-signed and reads/deletes carry explicit owner JWTs. A fresh
     PreparedRequest bypasses ambient Session auth, headers, params, cookies and
-    netrc; send() gets explicit TLS/proxy/redirect settings. Injected adapters
+    netrc. Each send uses explicit TLS and proxy settings. Injected adapters
     remain trusted transport code. ``network_policy`` runs before every request.
     """
     def __init__(
@@ -1342,8 +1308,7 @@ class MailClient:
                                     data=_jcs(body) if body is not None else None).prepare()
         deadline = time.monotonic() + self.timeout
         limit = self.max_response_bytes if max_bytes is None else min(self.max_response_bytes, max_bytes)
-        response = self.session.send(prepared, allow_redirects=False, timeout=self.timeout,
-                                     verify=True, cert=None, proxies={}, stream=True)
+        response = _send_prepared(self.session, prepared, self.timeout)
         try:
             final_url = getattr(response, 'url', None)
             if final_url and final_url != prepared.url:

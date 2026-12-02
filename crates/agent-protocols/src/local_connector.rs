@@ -87,9 +87,9 @@ pub const INBOX_CLAIM_LEASE_MS: i64 = 60_000;
 pub const ROOM_HISTORY_LIMIT: usize = 1000;
 /// Inbox entries kept; acknowledged ones are forgotten first, then the oldest.
 pub const INBOX_LIMIT: usize = 1000;
-/// Settled local mail messages kept in memory; oldest settled entries are forgotten first.
+/// Local history target. Unexpired messages remain available for reads and deduplication.
 pub const MAIL_HISTORY_LIMIT: usize = 1000;
-/// Soft upper bound on retained local mail payload bytes before evicting oldest settled entries.
+/// Local payload byte target. Only expired, settled messages are eligible for eviction.
 pub const MAIL_HISTORY_MAX_BYTES: usize = 64 * 1024 * 1024;
 
 /// Discourse and Knowledge clients built from discovery documents, shared by
@@ -1165,7 +1165,7 @@ impl LocalConnector {
             principal_id: Some(document.id.clone()),
             id: input.id,
             cursor: input.cursor,
-            limit: input.limit,
+            limit: input.limit.map(u64::from),
             ..DelegationQueryRequest::default()
         };
         let response = service.query_delegations(&request, None).await?;
@@ -1238,7 +1238,7 @@ impl LocalConnector {
             },
             principal_id: principal.as_ref().map(|p| p.id.clone()),
             status: input.status,
-            limit: input.limit,
+            limit: input.limit.map(u64::from),
             cursor: input.cursor,
             ..Default::default()
         };
@@ -2258,7 +2258,7 @@ impl LocalConnector {
             }
         };
         self.require_allowed_host(&service_origin(client.rooms_url())?)?;
-        Ok(client)
+        Ok(client.with_optional_network_policy(self.network_policy.clone()))
     }
 }
 

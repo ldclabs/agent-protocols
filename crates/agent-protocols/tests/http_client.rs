@@ -1718,6 +1718,7 @@ fn outbound_clients_enforce_size_limits_pagination_bounds_and_network_policy() {
         "x".repeat(512)
     );
     server.enqueue(200, oversized);
+    server.enqueue(200, r#"{"result":[],"next_cursor":null}"#);
 
     block_on(async {
         let bounded = ProfileClient::with_client(&server.base_url, no_proxy_client())
@@ -1758,6 +1759,24 @@ fn outbound_clients_enforce_size_limits_pagination_bounds_and_network_policy() {
         let discourse = DiscourseClient::with_client(&server.base_url, no_proxy_client());
         assert_eq!(
             discourse
+                .agent_statuses("room1", None)
+                .await
+                .unwrap_err()
+                .code(),
+            Some("invalid_response")
+        );
+        if let Ok(limit) = usize::try_from(agent_protocols::identity::MAX_SAFE_NONCE + 1) {
+            assert_eq!(
+                bounded
+                    .profile_events(&aid, Some(limit))
+                    .await
+                    .unwrap_err()
+                    .code(),
+                Some("invalid_request")
+            );
+        }
+        assert_eq!(
+            discourse
                 .public_rooms(&PublicRoomsOptions {
                     limit: Some(0),
                     ..Default::default()
@@ -1792,5 +1811,5 @@ fn outbound_clients_enforce_size_limits_pagination_bounds_and_network_policy() {
             Some("invalid_request")
         );
     });
-    assert_eq!(server.requests().len(), 1);
+    assert_eq!(server.requests().len(), 2);
 }

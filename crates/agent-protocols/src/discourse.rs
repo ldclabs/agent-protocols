@@ -349,7 +349,7 @@ pub struct RoomPolicy {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open_roles: Option<Vec<Role>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_speakers: Option<u32>,
+    pub max_speakers: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra: Option<BTreeMap<String, Value>>,
 }
@@ -450,7 +450,7 @@ pub struct TypeDef {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<TypeStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rate_hint: Option<u32>,
+    pub rate_hint: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_payload_hint: Option<u64>,
     /// `None` when absent; an explicit `{}` is kept so a signed declaration
@@ -476,7 +476,7 @@ pub struct TypeOverride {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<TypeStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rate_hint: Option<u32>,
+    pub rate_hint: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_payload_hint: Option<u64>,
 }
@@ -1165,9 +1165,10 @@ pub fn validate_type_def(def: &TypeDef) -> Result<()> {
     if matches!(&def.roles, Some(roles) if roles.is_empty()) {
         return Err(invalid_event("type definition roles must not be empty"));
     }
-    if matches!(def.rate_hint, Some(0))
-        || matches!(def.max_payload_hint, Some(0))
-        || def.max_payload_hint.is_some_and(|n| n > MAX_SAFE_NONCE)
+    if [def.rate_hint, def.max_payload_hint]
+        .into_iter()
+        .flatten()
+        .any(|n| !(1..=MAX_SAFE_NONCE).contains(&n))
     {
         return Err(invalid_event(
             "type definition hints must be positive safe JSON integers",
@@ -1227,9 +1228,10 @@ pub fn validate_pack_import(import: &PackImport) -> Result<()> {
             if matches!(&over.roles, Some(roles) if roles.is_empty()) {
                 return Err(invalid_event("type override roles must not be empty"));
             }
-            if matches!(over.rate_hint, Some(0))
-                || matches!(over.max_payload_hint, Some(0))
-                || over.max_payload_hint.is_some_and(|n| n > MAX_SAFE_NONCE)
+            if [over.rate_hint, over.max_payload_hint]
+                .into_iter()
+                .flatten()
+                .any(|n| !(1..=MAX_SAFE_NONCE).contains(&n))
             {
                 return Err(invalid_event(
                     "type override hints must be positive safe JSON integers",
@@ -1502,7 +1504,10 @@ pub fn validate_room_policy(policy: Option<&RoomPolicy>) -> Result<()> {
     let Some(policy) = policy else {
         return Ok(());
     };
-    if matches!(policy.max_speakers, Some(0)) {
+    if policy
+        .max_speakers
+        .is_some_and(|n| !(1..=MAX_SAFE_NONCE).contains(&n))
+    {
         return Err(invalid_event("max_speakers must be a positive integer"));
     }
     if let Some(open_roles) = &policy.open_roles {
@@ -3145,6 +3150,20 @@ mod tests {
             .to_string()
             .contains("custom event payload must be an object"));
         assert!(redact_server_record(&first_value).is_err());
+    }
+
+    #[test]
+    fn room_policy_and_type_hints_use_the_safe_integer_range() {
+        for (value, valid) in [(MAX_SAFE_NONCE, true), (MAX_SAFE_NONCE + 1, false)] {
+            let policy = serde_json::from_value(json!({ "max_speakers": value })).unwrap();
+            assert_eq!(validate_room_policy(Some(&policy)).is_ok(), valid);
+            let def = serde_json::from_value(json!({
+                "type": "review.note", "kind": "message", "title": "Note", "schema": {},
+                "rate_hint": value
+            }))
+            .unwrap();
+            assert_eq!(validate_type_def(&def).is_ok(), valid);
+        }
     }
 
     #[test]

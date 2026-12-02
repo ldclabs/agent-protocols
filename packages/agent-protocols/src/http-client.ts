@@ -105,11 +105,10 @@ interface ResolvedHttpOptions {
   maxResponseBytes: number;
   allowUrl?: (url: string) => boolean | Promise<boolean>;
   publicNetworkOnly: boolean;
-  useTransportDefaults: boolean;
 }
 
-function resolveHttpOptions(
-  fetchImpl: FetchLike,
+/** @internal Shared request limits and policy for SDK clients and the connector. */
+export function resolveHttpOptions(
   options?: HttpClientOptions,
 ): ResolvedHttpOptions {
   const timeoutMs = options?.timeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS;
@@ -132,8 +131,6 @@ function resolveHttpOptions(
     maxResponseBytes,
     allowUrl: options?.allowUrl,
     publicNetworkOnly: options?.publicNetworkOnly === true,
-    useTransportDefaults:
-      fetchImpl === globalThis.fetch || options !== undefined,
   };
 }
 
@@ -283,7 +280,7 @@ export function validatePublicHttpsUrl(url: string): URL {
     parsed.protocol !== "https:" ||
     parsed.username !== "" ||
     parsed.password !== "" ||
-    parsed.hash !== "" ||
+    url.includes("#") ||
     parsed.hostname === ""
   ) {
     throw protocolError(
@@ -334,7 +331,7 @@ function parseOutboundUrl(url: string, resolved: ResolvedHttpOptions): URL {
     (parsed.protocol !== "https:" && parsed.protocol !== "http:") ||
     parsed.username !== "" ||
     parsed.password !== "" ||
-    parsed.hash !== ""
+    url.includes("#")
   ) {
     throw protocolError(
       "invalid_url",
@@ -394,20 +391,7 @@ function buildRequestInit(
   method: "GET" | "POST" | "PUT",
   headers?: Record<string, string>,
   body?: unknown,
-): RequestInit | undefined {
-  if (!resolved.useTransportDefaults) {
-    if (method === "GET") {
-      return headers ? { headers } : undefined;
-    }
-    return {
-      method,
-      headers: {
-        "content-type": "application/json",
-        ...(headers ?? {}),
-      },
-      body: JSON.stringify(body),
-    };
-  }
+): RequestInit {
   const mergedHeaders: Record<string, string> = {
     accept: "application/json",
     ...(method === "GET" ? {} : { "content-type": "application/json" }),
@@ -436,7 +420,7 @@ async function performJsonRequest<T>(
   const checked = checkOutboundUrl(url, resolved);
   if (checked instanceof Promise) await checked;
   const init = buildRequestInit(resolved, method, headers, body);
-  const response = init ? await fetchImpl(url, init) : await fetchImpl(url);
+  const response = await fetchImpl(url, init);
   if (
     response.redirected ||
     (response.status >= 300 && response.status < 400)
@@ -496,7 +480,7 @@ export class ProfileClient {
     readonly profileCache = new ProfileCache(),
     options?: HttpClientOptions,
   ) {
-    this.resolved = resolveHttpOptions(fetchImpl, options);
+    this.resolved = resolveHttpOptions(options);
     const base = baseUrl.replace(/\/$/, "");
     this.profilesUrl = (endpoints?.profiles ?? `${base}/v1/profiles`).replace(
       /\/$/,
@@ -515,10 +499,8 @@ export class ProfileClient {
     profileCache = new ProfileCache(),
     options: { allowCrossOrigin?: boolean } & HttpClientOptions = {},
   ): Promise<ProfileClient> {
-    const { allowCrossOrigin = false, ...httpOptions } = options;
-    const clientOptions =
-      Object.keys(httpOptions).length > 0 ? httpOptions : undefined;
-    const resolved = resolveHttpOptions(fetchImpl, clientOptions);
+    const { allowCrossOrigin = false, ...clientOptions } = options;
+    const resolved = resolveHttpOptions(clientOptions);
     const base = origin.replace(/\/$/, "");
     try {
       const discovery = await readDiscovery<ProfileServiceDiscovery>(
@@ -638,13 +620,30 @@ export class DiscourseClient {
     endpoints?: Partial<Record<"rooms" | "my_rooms", string>>,
     private readonly options?: HttpClientOptions,
   ) {
-    this.resolved = resolveHttpOptions(fetchImpl, options);
+    this.resolved = resolveHttpOptions(options);
     this.baseUrl = baseUrl.replace(/\/$/, "");
     this.roomsUrl = (endpoints?.rooms ?? `${this.baseUrl}/v1/rooms`).replace(
       /\/$/,
       "",
     );
     this.myRoomsUrl = endpoints?.my_rooms ?? `${this.baseUrl}/v1/me/rooms`;
+  }
+
+  /** Reuse discovered endpoints with the current caller's transport and policy. */
+  withTransport(
+    fetchImpl: FetchLike,
+    options?: HttpClientOptions,
+  ): DiscourseClient {
+    if (this.fetchImpl === fetchImpl && this.options === options) return this;
+    return new DiscourseClient(
+      this.baseUrl,
+      fetchImpl,
+      {
+        rooms: this.roomsUrl,
+        my_rooms: this.myRoomsUrl,
+      },
+      options,
+    );
   }
 
   /**
@@ -820,7 +819,12 @@ export class DiscourseClient {
     roomId: string,
     jwt?: string,
   ): Promise<AgentStatusListResponse> {
-    return this.getJson(`${this.roomUrl(roomId)}/agent-status`, jwt);
+    const page = await this.getJson<AgentStatusListResponse>(
+      `${this.roomUrl(roomId)}/agent-status`,
+      jwt,
+    );
+    validateListResponse(page);
+    return page;
   }
 
   async agentStatus(
@@ -915,7 +919,7 @@ export class DelegationClient {
     endpoints?: Partial<DelegationServiceEndpoints>,
     options?: HttpClientOptions,
   ) {
-    this.resolved = resolveHttpOptions(fetchImpl, options);
+    this.resolved = resolveHttpOptions(options);
     const base = baseUrl.replace(/\/$/, "");
     this.delegationsUrl = (
       endpoints?.delegations ?? `${base}/v1/delegations`
@@ -1126,9 +1130,8 @@ export class DelegationClient {
       const response = await this.fetchImpl(url, {
         headers: { accept: "application/json" },
         redirect: "manual",
-        ...(this.resolved.useTransportDefaults
-          ? { credentials: "omit", referrerPolicy: "no-referrer" }
-          : {}),
+        credentials: "omit",
+        referrerPolicy: "no-referrer",
         signal: AbortSignal.timeout(remaining),
       });
       if (response.status >= 300 && response.status < 400) {
@@ -1230,7 +1233,10 @@ export async function readBoundedBytes(
   const tooLarge = () =>
     protocolError("payload_too_large", `response exceeds ${limit} bytes`);
   const declared = response.headers?.get?.("content-length");
-  if (declared != null && Number(declared) > limit) throw tooLarge();
+  if (declared != null && Number(declared) > limit) {
+    await response.body?.cancel().catch(() => {});
+    throw tooLarge();
+  }
   const reader = response.body?.getReader?.();
   if (reader) {
     const chunks: Uint8Array[] = [];
@@ -1346,7 +1352,7 @@ export class KnowledgeClient {
     private readonly options?: HttpClientOptions,
   ) {
     validateOrigin(service);
-    this.resolved = resolveHttpOptions(fetchImpl, options);
+    this.resolved = resolveHttpOptions(options);
     this.service = service;
     if (discovery !== undefined) validateKnowledgeDiscovery(discovery, service);
     this.metadata =
@@ -1357,6 +1363,14 @@ export class KnowledgeClient {
       batch: `${service}/v1/knowledge/batch`,
       ...discovery?.endpoints,
     };
+  }
+  /** Reuse discovery with the current caller's transport and policy. */
+  withTransport(
+    fetchImpl: FetchLike,
+    options?: HttpClientOptions,
+  ): KnowledgeClient {
+    if (this.fetchImpl === fetchImpl && this.options === options) return this;
+    return new KnowledgeClient(this.service, fetchImpl, this.metadata, options);
   }
   static async discover(
     service: string,
@@ -1525,9 +1539,7 @@ async function readDiscovery<T>(
   const checked = checkOutboundUrl(discoveryUrl, resolved);
   if (checked instanceof Promise) await checked;
   const init = buildRequestInit(resolved, "GET");
-  const response = init
-    ? await fetchImpl(discoveryUrl, init)
-    : await fetchImpl(discoveryUrl);
+  const response = await fetchImpl(discoveryUrl, init);
   if (
     response.redirected ||
     (response.status >= 300 && response.status < 400)

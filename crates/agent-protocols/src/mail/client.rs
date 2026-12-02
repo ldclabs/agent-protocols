@@ -33,7 +33,7 @@ impl fmt::Debug for MailClient {
 }
 impl MailClient {
     pub fn new(origin: impl Into<String>) -> Result<Self> {
-        Self::build(origin.into(), reqwest::Client::builder())
+        Self::build(origin.into(), reqwest::Client::builder().no_proxy())
     }
     /// Builds a Mail client hardened with connection-level public-network DNS/IP egress checks.
     pub fn new_public(origin: impl Into<String>) -> Result<Self> {

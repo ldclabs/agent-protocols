@@ -18,6 +18,7 @@ import {
 } from "./knowledge.js";
 import {
   LOCAL_CONNECTOR_SNAPSHOT_VERSION,
+  MAIL_HISTORY_LIMIT,
   LocalConnector,
   type LocalConnectorOptions,
   standardToolDefinitions,
@@ -35,7 +36,12 @@ import {
   TOOL_MAIL_SYNC,
   TOOL_ROOM_STATE,
 } from "./local-connector.js";
-import { MailRelayStore, type MailboxCard, type MailPacket } from "./mail.js";
+import {
+  MailRelayStore,
+  newMailId,
+  type MailboxCard,
+  type MailPacket,
+} from "./mail.js";
 
 const ORIGIN = "https://services.example.test";
 
@@ -372,6 +378,42 @@ test("letters round-trip with replies, retries, and restored keys", async () => 
   restored.restoreMailKeys(keys);
   const resynced = await call(restored, TOOL_MAIL_SYNC, {});
   assert.equal(resynced.received[0].parts[0].text, "second");
+});
+
+test("unexpired mail survives a full history and is deduplicated after restore", async () => {
+  const s = services();
+  const sender = s.connector(1),
+    recipient = s.connector(2);
+  const box = await openMailbox(recipient);
+  await call(sender, TOOL_MAIL_SEND, {
+    to: box.address,
+    text: "keep until expiry",
+  });
+  await call(recipient, TOOL_MAIL_SYNC, {});
+  const snapshot = recipient.snapshot();
+  const first = snapshot.mail.messages[0];
+  for (let i = 0; i < MAIL_HISTORY_LIMIT; i++) {
+    snapshot.mail.messages.push({
+      ...first,
+      message: { ...first.message, message_id: newMailId() },
+    });
+  }
+  const restored = LocalConnector.fromSnapshot(
+    AgentSigner.fromSeed(new Uint8Array(32).fill(2)),
+    snapshot,
+    { fetchImpl: s.fetchImpl },
+  );
+  restored.restoreMailKeys(recipient.mailKeysSnapshot());
+  assert.equal(
+    (
+      await call(restored, TOOL_MAIL_LIST, {
+        message_id: first.message.message_id,
+      })
+    ).messages.length,
+    1,
+  );
+  assert.deepEqual((await call(restored, TOOL_MAIL_SYNC, {})).received, []);
+  assert.equal(s.packets(box.mailbox_id), 0);
 });
 
 test("mailbox rotation, closing, sender policy, and the allowlist", async () => {

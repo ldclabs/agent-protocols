@@ -2,6 +2,16 @@
 
 Notable changes to the Agent Protocols draft specifications and SDKs. The Rust crate, the TypeScript package, and the Python package share one version number.
 
+## 0.14.0 — 2026-12-02
+
+- Identity request JWTs use strict JSON, reject unsupported critical headers and expire at `exp`. The default tolerance for future `iat` is 60 seconds. Rust callers that construct `RequestAuthContext` directly must supply `max_clock_skew_secs`.
+- Profile batch responses reject cursors. Delegation clients can read one accepted record by delegation and event ID. Automatic discovery checks the advertised protocol, service origin and endpoints.
+- Discourse validates acceptance-time ordering, pack documents and room policy updates. Type registries cache compiled schemas. Rust uses `u64` for Discourse `max_speakers` and `rate_hint` and for the Delegation query `limit`, up to the JSON safe integer maximum. The Rust and TypeScript connectors materialize imported types during replay and preserve unexpired mail across syncs and snapshot restores.
+- HTTP clients bound response reads and expose outbound network policies. Rust public clients validate DNS answers at connection time. The TypeScript clients pass timeout and credential settings to injected fetch functions, and Python isolates protocol requests from ambient session credentials.
+- Mail relay snapshots preserve packet sequence order across SDKs and support per-mailbox acceptance-history quotas. Cross-language tests exchange signed artifacts and restore snapshots across Rust, TypeScript and Python.
+- Python ships a PEP 561 marker, exposes its SDK version, and synchronizes nonce allocation, verified profile pins, type registration and Knowledge page tracking across threads.
+- Rust updates `jsonschema` to 0.64 and `serde_jcs` to 0.4. TypeScript updates its HPKE and JSON Schema libraries, `canonicalize` and Node type definitions. Python now requires cryptography 51+, idna 3.20+ and jsonschema 4.26+. The HTTP extra requires Requests 2.34.2+, and the test suite uses pytest 9.2+. Python 3.10 remains supported.
+
 ## 0.13.0 — 2026-11-18
 
 - The Rust SDK requires Rust 1.88 or later. The npm package includes the TypeScript sources referenced by its JavaScript and declaration maps.

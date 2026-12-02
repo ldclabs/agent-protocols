@@ -70,6 +70,7 @@ import {
   ProfileClient,
   readBoundedBytes,
   readBoundedJson,
+  resolveHttpOptions,
   validatePublicHttpsUrl,
 } from "../http-client.js";
 import {
@@ -288,9 +289,9 @@ export const INBOX_CLAIM_LEASE_MS = 60_000;
 export const ROOM_HISTORY_LIMIT = 1000;
 /** Inbox entries kept; acknowledged ones are forgotten first, then the oldest. */
 export const INBOX_LIMIT = 1000;
-/** Settled local mail messages kept in memory; oldest settled entries are forgotten first. */
+/** Local history target. Unexpired messages remain available for reads and deduplication. */
 export const MAIL_HISTORY_LIMIT = 1000;
-/** Soft upper bound on retained local mail payload bytes before evicting oldest settled entries. */
+/** Local payload byte target. Only expired, settled messages are eligible for eviction. */
 export const MAIL_HISTORY_MAX_BYTES = 64 * 1024 * 1024;
 /** `max_packet_bytes` of a new mailbox. */
 const DEFAULT_MAX_PACKET_BYTES = 262_144;
@@ -474,19 +475,28 @@ function storedMailBytes(stored: StoredMailMessage): number {
   return total;
 }
 
-/** Evicts oldest settled (non-queued) local mail messages beyond count or byte limits. */
-function trimMailHistory(messages: StoredMailMessage[]): void {
+/** Under storage pressure, drop expired history oldest first, preserving queued retries. */
+function trimMailHistory(
+  messages: StoredMailMessage[],
+  now: number,
+): StoredMailMessage[] {
+  let count = messages.length;
   let totalBytes = 0;
   for (const stored of messages) totalBytes += storedMailBytes(stored);
-  while (
-    messages.length > MAIL_HISTORY_LIMIT ||
-    totalBytes > MAIL_HISTORY_MAX_BYTES
-  ) {
-    const idx = messages.findIndex((stored) => !isQueued(stored));
-    if (idx < 0) break;
-    totalBytes -= storedMailBytes(messages[idx]);
-    messages.splice(idx, 1);
-  }
+  if (count <= MAIL_HISTORY_LIMIT && totalBytes <= MAIL_HISTORY_MAX_BYTES)
+    return messages;
+  return messages.filter((stored) => {
+    if (
+      (count > MAIL_HISTORY_LIMIT || totalBytes > MAIL_HISTORY_MAX_BYTES) &&
+      now >= stored.message.expires_at &&
+      !isQueued(stored)
+    ) {
+      count--;
+      totalBytes -= storedMailBytes(stored);
+      return false;
+    }
+    return true;
+  });
 }
 
 // ── Room metadata getters: prefer the host-materialized value, fall back to
@@ -696,7 +706,7 @@ export class LocalConnector {
       maxResponseBytes !== undefined ||
       allowUrl !== undefined ||
       publicNetworkOnly !== undefined
-        ? { timeoutMs, maxResponseBytes, allowUrl, publicNetworkOnly }
+        ? { ...resolveHttpOptions(options), maxResponseBytes }
         : undefined;
   }
 
@@ -790,8 +800,7 @@ export class LocalConnector {
       state.mail.mailboxes.set(box.mailbox_id, box.cards);
     state.mail.pins = new MailCardCache({ version: 1, pins: doc.mail.pins });
     state.mail.blockedSenders = new Set(doc.mail.blocked_senders);
-    state.mail.messages = doc.mail.messages;
-    trimMailHistory(state.mail.messages);
+    state.mail.messages = trimMailHistory(doc.mail.messages, unixTimeMillis());
     const connector = new LocalConnector(signer, { ...options, state });
     connector.nonces = nonces;
     return connector;
@@ -1233,7 +1242,7 @@ export class LocalConnector {
       (parsed.protocol !== "https:" && parsed.protocol !== "http:") ||
       parsed.username !== "" ||
       parsed.password !== "" ||
-      parsed.hash !== ""
+      url.includes("#")
     ) {
       throw protocolError(
         "invalid_url",
@@ -1252,13 +1261,9 @@ export class LocalConnector {
     const timeoutMs = this.httpOptions?.timeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS;
     const response = await this.fetchImpl(url, {
       redirect: "error",
-      ...(this.fetchImpl === globalThis.fetch || this.httpOptions !== undefined
-        ? {
-            credentials: "omit",
-            referrerPolicy: "no-referrer",
-            signal: AbortSignal.timeout(timeoutMs),
-          }
-        : {}),
+      credentials: "omit",
+      referrerPolicy: "no-referrer",
+      signal: AbortSignal.timeout(timeoutMs),
       ...(jwt ? { headers: { authorization: `Bearer ${jwt}` } } : {}),
     });
     if (
@@ -3449,7 +3454,7 @@ export class LocalConnector {
     const status = await this.deliver(stored, card);
     const view = mailMessageView(stored, false);
     this.state.mail.messages.push(stored);
-    trimMailHistory(this.state.mail.messages);
+    this.state.mail.messages = trimMailHistory(this.state.mail.messages, now);
     return { status, message: view };
   }
 
@@ -3832,7 +3837,6 @@ export class LocalConnector {
     };
     this.insertInbox(mailInboxItem(message, now));
     this.state.mail.messages.push(stored);
-    trimMailHistory(this.state.mail.messages);
     return { stored: mailMessageView(stored, false) };
   }
 
@@ -3877,7 +3881,6 @@ export class LocalConnector {
     mail.messages = mail.messages.filter(
       (stored) => now < stored.message.expires_at,
     );
-    trimMailHistory(mail.messages);
   }
 
   private replyParent(
@@ -4110,7 +4113,7 @@ export class LocalConnector {
       );
       this.discovery.knowledge.set(origin, client);
     }
-    return client;
+    return client.withTransport(this.fetchImpl, this.httpOptions);
   }
 
   private isAllowedHost(host: string): boolean {
@@ -4231,7 +4234,7 @@ export class LocalConnector {
       if (keep) this.discovery.discourse.set(key, client);
     }
     this.requireAllowedHost(serviceOrigin(client.roomsUrl));
-    return client;
+    return client.withTransport(this.fetchImpl, this.httpOptions);
   }
 
   /**

@@ -82,7 +82,12 @@ test("ProfileClient calls every endpoint with the right method and path", async 
   });
 
   assert.equal(calls[0].url, `https://api.example.com/v1/profiles/${AGENT_ID}`);
-  assert.equal(calls[0].init, undefined);
+  for (const { init } of calls) {
+    assert.equal(init?.redirect, "error");
+    assert.equal(init.credentials, "omit");
+    assert.equal(init.referrerPolicy, "no-referrer");
+    assert.ok(init.signal instanceof AbortSignal);
+  }
   assert.equal(calls[1].url, "https://api.example.com/v1/profiles/batch");
   assert.equal(calls[1].init?.method, "POST");
   assert.match(String(calls[1].init?.body), /ids/);
@@ -184,7 +189,7 @@ test("DiscourseClient calls every endpoint and forwards bearer tokens", async ()
     "Bearer jwt-c",
   );
   assert.equal(calls[9].url, "https://api.example.com/v1/rooms/room1/events");
-  assert.equal(calls[9].init?.headers, undefined);
+  assert.equal(new Headers(calls[9].init?.headers).has("authorization"), false);
   assert.equal(
     calls[10].url,
     "https://api.example.com/v1/rooms/room1/events?after_seq=7&limit=10&cursor=a%20b",
@@ -294,7 +299,10 @@ test("discovery and Discourse JWTs are bound to the configured origin", async ()
   const discourse = await DiscourseClient.discover(origin, fetchImpl);
   await discourse.myRooms("jwt");
   assert.equal(calls[2].url, `${origin}/v1/me/rooms`);
-  assert.deepEqual(calls[2].init?.headers, { authorization: "Bearer jwt" });
+  assert.equal(
+    new Headers(calls[2].init?.headers).get("authorization"),
+    "Bearer jwt",
+  );
 
   const explicit = new DiscourseClient(origin, fetchImpl, {
     rooms: `${otherOrigin}/rooms`,

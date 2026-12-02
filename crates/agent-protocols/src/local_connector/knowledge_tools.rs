@@ -279,7 +279,7 @@ impl LocalConnector {
         let origin = self.knowledge_origin(service)?;
         let cached = self.discovery.knowledge().get(&origin).cloned();
         if let Some(client) = cached {
-            return Ok(client);
+            return Ok(client.with_optional_network_policy(self.network_policy.clone()));
         }
         let mut client = KnowledgeClient::with_client(&origin, self.http.clone())?
             .with_optional_network_policy(self.network_policy.clone());
