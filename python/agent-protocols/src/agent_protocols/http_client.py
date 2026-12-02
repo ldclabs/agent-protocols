@@ -30,6 +30,7 @@ from .identity import (
     parse_strict_json,
     service_origin,
     validate_agent_id,
+    validate_list_response,
     validate_origin,
     verify_request_jwt,
 )
@@ -544,7 +545,9 @@ class ProfileClient:
         validate_agent_id(agent_id)
         _validate_pagination_input(limit, cursor)
         url = _query(f"{self.profiles_url}/{agent_id}/events", {"limit": limit, "cursor": cursor})
-        return self._request("GET", url)
+        page = self._request("GET", url)
+        validate_list_response(page)
+        return page
 
     def submit_profile_update(self, envelope: Envelope) -> dict[str, Any]:
         return self._request("POST", self.profiles_url, json_body=envelope)
@@ -644,7 +647,7 @@ class DiscourseClient:
         cursor: str | None = None,
     ) -> dict[str, Any]:
         _validate_pagination_input(limit, cursor)
-        return self._get(
+        page = self._get(
             _query(
                 self.rooms_url,
                 {
@@ -660,6 +663,8 @@ class DiscourseClient:
                 },
             )
         )
+        validate_list_response(page)
+        return page
 
     def my_rooms(
         self,
@@ -671,13 +676,15 @@ class DiscourseClient:
         cursor: str | None = None,
     ) -> dict[str, Any]:
         _validate_pagination_input(limit, cursor)
-        return self._get(
+        page = self._get(
             _query(
                 self.my_rooms_url,
                 {"status": status, "membership": membership, "limit": limit, "cursor": cursor},
             ),
             jwt=jwt,
         )
+        validate_list_response(page)
+        return page
 
     def request_join(self, room_id: str, envelope: Envelope) -> dict[str, Any]:
         """Submits a signed `room.join.request`; the signature authenticates the applicant."""
@@ -696,10 +703,12 @@ class DiscourseClient:
         cursor: str | None = None,
     ) -> dict[str, Any]:
         _validate_pagination_input(limit, cursor)
-        return self._get(
+        page = self._get(
             _query(f"{self.rooms_url}/{room_id}/join-requests", {"status": status, "limit": limit, "cursor": cursor}),
             jwt=jwt,
         )
+        validate_list_response(page)
+        return page
 
     def join_room(self, room_id: str, envelope: Envelope) -> dict[str, Any]:
         return self._post(f"{self.rooms_url}/{room_id}", envelope)
@@ -720,10 +729,12 @@ class DiscourseClient:
         jwt: str | None = None,
     ) -> dict[str, Any]:
         _validate_pagination_input(limit, cursor)
-        return self._get(
+        page = self._get(
             _query(f"{self.rooms_url}/{room_id}/events", {"after_seq": after_seq, "limit": limit, "cursor": cursor}),
             jwt=jwt,
         )
+        validate_list_response(page)
+        return page
 
     def agent_statuses(self, room_id: str, jwt: str | None = None) -> dict[str, Any]:
         return self._get(f"{self.rooms_url}/{room_id}/agent-status", jwt=jwt)
@@ -899,7 +910,9 @@ class DelegationClient:
     def delegation_events(self, delegation_id: str, cursor: str | None = None) -> dict[str, Any]:
         validate_delegation_id(delegation_id)
         _validate_pagination_input(None, cursor)
-        return self._request("GET", _query(f"{self.delegations_url}/{delegation_id}/events", {"cursor": cursor}))
+        page = self._request("GET", _query(f"{self.delegations_url}/{delegation_id}/events", {"cursor": cursor}))
+        validate_list_response(page)
+        return page
 
     def delegation_event(self, delegation_id: str, event_id: str) -> dict[str, Any]:
         """Reads one accepted record by ``event_id``
@@ -958,11 +971,18 @@ class DelegationClient:
         principal's authoritative service through that origin, never through a
         URL supplied by whoever presented the credential."""
         validate_delegation_query_request(request, allow_enumeration=jwt is not None)
-        return self._request("POST", query_url, headers=_auth_headers(jwt), json_body=request)
+        page = self._request("POST", query_url, headers=_auth_headers(jwt), json_body=request)
+        validate_list_response(page)
+        return page
 
     def _read_principal(self, url: str) -> tuple[dict[str, Any], str]:
         max_bytes = min(self.max_response_bytes, _MAX_PRINCIPAL_DOCUMENT_BYTES)
+        budget = min(self.timeout, _PRINCIPAL_TIMEOUT)
+        deadline = time.monotonic() + budget
         for redirects in range(6):
+            hop_timeout = budget if redirects == 0 else deadline - time.monotonic()
+            if hop_timeout <= 0:
+                raise TimeoutError("principal resolution timed out")
             parsed = urlparse(url)
             if (
                 parsed.scheme != "https"
@@ -977,12 +997,11 @@ class DelegationClient:
                 public_network_only=self.public_network_only,
                 network_policy=self.network_policy,
             )
-            deadline = time.monotonic() + self.timeout
             response = self.session.get(
                 url,
                 headers={"Accept": "application/json"},
                 allow_redirects=False,
-                timeout=self.timeout,
+                timeout=hop_timeout,
                 stream=True,
             )
             if 300 <= getattr(response, "status_code", 200) < 400:

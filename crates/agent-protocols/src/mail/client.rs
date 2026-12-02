@@ -35,12 +35,17 @@ impl MailClient {
     pub fn new(origin: impl Into<String>) -> Result<Self> {
         Self::build(origin.into(), reqwest::Client::builder())
     }
-    /// Builds a Mail client hardened with public-network DNS/IP egress checks.
+    /// Builds a Mail client hardened with connection-level public-network DNS/IP egress checks.
     pub fn new_public(origin: impl Into<String>) -> Result<Self> {
         let origin = origin.into();
         crate::http_client::validate_public_https_url(&origin)?;
-        Ok(Self::build(origin, reqwest::Client::builder().no_proxy())?
-            .with_public_network_policy())
+        Ok(Self::build(
+            origin,
+            reqwest::Client::builder()
+                .no_proxy()
+                .dns_resolver(Arc::new(crate::http_client::PublicDnsResolver)),
+        )?
+        .with_public_network_policy())
     }
     /// An isolated TLS trust store, useful for private relays and HTTPS tests.
     /// This deliberately accepts certificates rather than a preconfigured HTTP
@@ -140,17 +145,30 @@ impl MailClient {
     }
     /// Informational discovery document; it never changes delivery paths.
     pub async fn protocol(&self) -> Result<Value> {
+        let limit = self
+            .max_response_bytes
+            .min(crate::http_client::MAX_DISCOVERY_DOCUMENT_BYTES);
         let value = self
-            .send(
+            .send_bounded(
                 self.inner
                     .get(format!("{}/.well-known/agent-mail", self.origin)),
                 200,
+                limit,
             )
             .await?;
         validate_discovery(&value, &self.origin)?;
         Ok(value)
     }
     async fn send(&self, request: reqwest::RequestBuilder, expected: u16) -> Result<Value> {
+        self.send_bounded(request, expected, self.max_response_bytes)
+            .await
+    }
+    async fn send_bounded(
+        &self,
+        request: reqwest::RequestBuilder,
+        expected: u16,
+        max_bytes: usize,
+    ) -> Result<Value> {
         let built = request.timeout(self.timeout).build()?;
         if let Some(policy) = &self.network_policy {
             policy(built.url().as_str())?;
@@ -186,7 +204,7 @@ impl MailClient {
             .map(str::to_owned);
         if response
             .content_length()
-            .is_some_and(|n| n > self.max_response_bytes as u64)
+            .is_some_and(|n| n > max_bytes as u64)
         {
             return Err(fail(
                 "payload_too_large",
@@ -195,7 +213,7 @@ impl MailClient {
         }
         let mut bytes = Vec::new();
         while let Some(chunk) = response.chunk().await? {
-            if bytes.len().saturating_add(chunk.len()) > self.max_response_bytes {
+            if bytes.len().saturating_add(chunk.len()) > max_bytes {
                 return Err(fail(
                     "payload_too_large",
                     "Mail response exceeds configured limit",

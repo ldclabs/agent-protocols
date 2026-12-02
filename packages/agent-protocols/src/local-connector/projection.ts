@@ -133,6 +133,32 @@ function applyRoomUpdate(
 }
 
 /**
+ * O(1) lookup by `seq` over the contiguous local record window, falling back to
+ * binary search if a restored snapshot contains gaps.
+ */
+export function recordBySeq(
+  room: LocalRoomState,
+  seq: number,
+): ArchiveRecord | undefined {
+  const first = room.records[0];
+  if (!first || seq < first.seq) return undefined;
+  const offset = seq - first.seq;
+  if (offset < room.records.length && room.records[offset]?.seq === seq) {
+    return room.records[offset];
+  }
+  let lo = 0;
+  let hi = room.records.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    const candidate = room.records[mid];
+    if (candidate.seq === seq) return candidate;
+    if (candidate.seq < seq) lo = mid + 1;
+    else hi = mid - 1;
+  }
+  return undefined;
+}
+
+/**
  * Whether `record` is already in the local chain: a held record with its hash,
  * or one older than every record the bounded history still holds.
  */
@@ -141,7 +167,7 @@ export function isDuplicateRecord(
   record: ArchiveRecord,
 ): boolean {
   if (record.seq > room.syncedSeq) return false;
-  const held = room.records.find((existing) => existing.seq === record.seq);
+  const held = recordBySeq(room, record.seq);
   if (held) return held.hash === record.hash;
   return room.records.length > 0 && record.seq < room.records[0].seq;
 }
@@ -209,7 +235,7 @@ export function validateRecordBasePrecondition(
     }
     return;
   }
-  const anchor = room.records.find((existing) => existing.seq === baseSeq);
+  const anchor = recordBySeq(room, baseSeq);
   if (anchor && anchor.hash !== baseHash) {
     throw invalidPayload("record base_hash does not match the anchored record");
   }
@@ -240,10 +266,19 @@ export function applyRecordProjection(
           decl.pack === undefined ||
           Object.hasOwn(packs, decl.pack);
         if (declarations.every(isAvailable)) {
-          room.room.types = TypeRegistry.fromDeclarations(
+          const defs = TypeRegistry.fromDeclarations(
             declarations,
             packs,
           ).definitions();
+          // Preserve any host-supplied later definitions (for example from an
+          // external pack on an unallowlisted origin) loaded via GET /rooms/{id}
+          // before replaying seq 1.
+          for (const existing of room.room.types ?? []) {
+            if (!defs.some((def) => def.type === existing.type)) {
+              defs.push(existing);
+            }
+          }
+          room.room.types = defs;
         } else if (!room.room.types?.length) {
           room.room.types = TypeRegistry.fromDeclarations(
             declarations.filter(isAvailable),

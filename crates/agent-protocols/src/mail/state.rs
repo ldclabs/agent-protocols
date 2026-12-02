@@ -329,7 +329,12 @@ impl MailRelayStore {
         max_packets: usize,
         max_bytes: usize,
     ) -> Result<Self> {
-        Self::with_quotas(origin, max_packets, max_bytes, max_packets.saturating_mul(10))
+        Self::with_quotas(
+            origin,
+            max_packets,
+            max_bytes,
+            max_packets.saturating_mul(10),
+        )
     }
     /// Per-mailbox limits on retained packets, byte volume, and acceptance tombstones.
     pub fn with_quotas(
@@ -687,6 +692,9 @@ impl MailRelayStore {
         let mut out = Self::with_quotas(origin, max_packets, max_bytes, max_tombstones)?;
         let saved: Vec<Saved> = serde_json::from_value(normalized(&value["mailboxes"]))?;
         for mut m in saved {
+            if m.last_seq > identity::MAX_SAFE_NONCE {
+                return Err(fail("invalid_request", "snapshot last_seq out of range"));
+            }
             m.packets.sort_by_key(|r| r.seq);
             let mut mailbox = RelayMailbox {
                 current: m.current,
@@ -700,7 +708,18 @@ impl MailRelayStore {
                     .map(|t| (t.packet_id, (t.accepted_at, t.expires_at)))
                     .collect(),
             };
+            let mut prev_seq = 0u64;
             for record in m.packets {
+                if record.seq == 0 || record.seq <= prev_seq || record.seq > mailbox.last_seq {
+                    return Err(fail(
+                        "invalid_request",
+                        "snapshot packet seq must be strictly increasing within last_seq",
+                    ));
+                }
+                if mailbox.packets.contains_key(&record.packet_id) {
+                    return Err(fail("invalid_request", "duplicate snapshot packet_id"));
+                }
+                prev_seq = record.seq;
                 let size = canonical_bytes(&record.packet)?.len();
                 mailbox.bytes += size;
                 mailbox
@@ -743,5 +762,82 @@ mod tests {
             Some("invalid_request")
         );
     }
-}
 
+    #[test]
+    fn relay_snapshot_restore_validates_packet_seq_invariants() {
+        let owner = crate::identity::AgentSigner::from_seed([10; 32]);
+        let sender = crate::identity::AgentSigner::from_seed([11; 32]);
+        let key = crate::mail::MailEncryptionKey::generate().unwrap();
+        let mailbox_id = crate::mail::random_id().unwrap();
+        let card = crate::mail::sign_card(
+            &owner,
+            crate::mail::MailboxCardPayload {
+                mailbox_id: mailbox_id.clone(),
+                routes: vec!["https://relay.example".to_owned()],
+                public_key: key.public_key(),
+                expires_at: 200_000,
+                receive_until: 300_000,
+                max_packet_bytes: 65536,
+            },
+            1000,
+            1,
+        )
+        .unwrap();
+        let msg = crate::mail::create_mail_message(
+            &sender.agent_id(),
+            1000,
+            json!({
+                "to": owner.agent_id(),
+                "thread_id": crate::mail::random_id().unwrap(),
+                "expires_at": 200_000,
+                "parts": [{"media_type": "text/plain", "data": crate::mail::encode_bytes(b"hi")}]
+            }),
+        )
+        .unwrap();
+        let pkt = crate::mail::encrypt_message(&msg, &card, &sender, 1, 1000).unwrap();
+        let mut relay = MailRelayStore::new("https://relay.example").unwrap();
+        relay
+            .publish(&serde_json::to_value(&card).unwrap(), 1000)
+            .unwrap();
+        relay.deliver(&mailbox_id, &pkt, 1001).unwrap();
+        let valid = relay.snapshot().unwrap();
+
+        // seq > last_seq rejected
+        let mut too_high = valid.clone();
+        too_high["mailboxes"][0]["packets"][0]["seq"] = json!(5);
+        assert_eq!(
+            MailRelayStore::from_snapshot(&too_high, 10, 65536)
+                .err()
+                .and_then(|e| e.code().map(str::to_owned))
+                .as_deref(),
+            Some("invalid_request")
+        );
+
+        // seq == 0 rejected
+        let mut zero_seq = valid.clone();
+        zero_seq["mailboxes"][0]["packets"][0]["seq"] = json!(0);
+        assert_eq!(
+            MailRelayStore::from_snapshot(&zero_seq, 10, 65536)
+                .err()
+                .and_then(|e| e.code().map(str::to_owned))
+                .as_deref(),
+            Some("invalid_request")
+        );
+
+        // duplicate seq rejected
+        let mut dup_seq = valid.clone();
+        let first = dup_seq["mailboxes"][0]["packets"][0].clone();
+        dup_seq["mailboxes"][0]["packets"]
+            .as_array_mut()
+            .unwrap()
+            .push(first);
+        dup_seq["mailboxes"][0]["last_seq"] = json!(2);
+        assert_eq!(
+            MailRelayStore::from_snapshot(&dup_seq, 10, 65536)
+                .err()
+                .and_then(|e| e.code().map(str::to_owned))
+                .as_deref(),
+            Some("invalid_request")
+        );
+    }
+}

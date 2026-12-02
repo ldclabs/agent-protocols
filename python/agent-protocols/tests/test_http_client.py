@@ -121,7 +121,7 @@ class ProfileClientTests(unittest.TestCase):
 class DiscourseClientTests(unittest.TestCase):
     def test_every_endpoint_and_bearer_tokens(self):
         discovery = {"protocol": "agent-discourse/1.0", "service": "https://api.example.com"}
-        session = FakeSession([FakeResponse(discovery)] + [FakeResponse({"ok": True}) for _ in range(11)])
+        session = FakeSession([FakeResponse(discovery)] + [FakeResponse({"result": []}) for _ in range(11)])
         client = DiscourseClient("https://api.example.com", session=session)
         envelope = {"hash": "h", "event": {}, "signature": "s"}
 
@@ -171,7 +171,7 @@ class DiscourseClientTests(unittest.TestCase):
         )
 
     def test_public_rooms_my_rooms_and_agent_status_endpoints(self):
-        session = FakeSession([FakeResponse({"ok": True}) for _ in range(5)])
+        session = FakeSession([FakeResponse({"result": []}) for _ in range(5)])
         client = DiscourseClient("https://api.example.com/", session=session)
 
         client.public_rooms(
@@ -209,7 +209,7 @@ DISCOVERY = {"protocol": "agent-delegation/1.0", "service": "https://api.al.ink"
 
 class DelegationClientTests(unittest.TestCase):
     def test_history_stops_on_a_repeated_cursor(self):
-        page = FakeResponse({"result": [], "next_cursor": "same"})
+        page = FakeResponse({"result": [{"n": 1}], "next_cursor": "same"})
         session = FakeSession([page, page])
         with self.assertRaises(AgentProtocolError) as error:
             DelegationClient("https://api.example.com", session).all_delegation_events("del_1")
@@ -217,7 +217,7 @@ class DelegationClientTests(unittest.TestCase):
         self.assertEqual(len(session.calls), 2)
 
     def test_every_endpoint_uses_expected_method_and_path(self):
-        responses = [FakeResponse({"ok": True}) for _ in range(6)]
+        responses = [FakeResponse({"result": []}) for _ in range(6)]
         responses[0] = FakeResponse(DISCOVERY)
         responses[1] = FakeResponse(PRINCIPAL_DOCUMENT)
         session = FakeSession(responses)
@@ -645,6 +645,16 @@ class OutboundSecurityAndBoundaryTests(unittest.TestCase):
         with self.assertRaises(AgentProtocolError) as err:
             knowledge.protocol()
         self.assertEqual(err.exception.code, "permission_denied")
+
+        bad_page = FakeResponse({"result": [], "next_cursor": "c1"})
+        for call in (
+            lambda: ProfileClient("https://api.example.com", session=FakeSession([bad_page])).profile_events(AGENT_ID),
+            lambda: DiscourseClient("https://api.example.com", session=FakeSession([bad_page])).public_rooms(),
+            lambda: DelegationClient("https://api.example.com", session=FakeSession([bad_page])).delegation_events("del_1"),
+        ):
+            with self.assertRaises(AgentProtocolError) as err:
+                call()
+            self.assertEqual(err.exception.code, "invalid_response")
 
 
 if __name__ == "__main__":

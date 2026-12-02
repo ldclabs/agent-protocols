@@ -757,10 +757,25 @@ test("verifyRequestJwt rejects UTF-8 BOM, enforces 60s skew, and maps failures t
     { code: "invalid_token" },
   );
 
+  // Missing kid/iss/sub (all undefined) must map to invalid_token, never crash.
+  const noKidHeader = Buffer.from(JSON.stringify({ alg: "EdDSA", typ: "JWT" })).toString("base64url");
+  const noIssClaims = Buffer.from(
+    JSON.stringify({ aud: binding.audience, iat: 200, exp: 500 }),
+  ).toString("base64url");
+  assert.throws(
+    () => verifyRequestJwt(`${noKidHeader}.${noIssClaims}.${sig}`, { ...binding, nowSecs: 200 }),
+    { code: "invalid_token" },
+  );
+
   // 127 nested arrays are accepted; 128th container depth is rejected with invalid_event.
   assert.ok(Array.isArray(parseStrictJson(`${"[".repeat(127)}0${"]".repeat(127)}`)));
+  assert.ok(Array.isArray(parseStrictJson(`${"[".repeat(127)}${"]".repeat(127)}`)));
   assert.throws(
     () => parseStrictJson(`${"[".repeat(128)}0${"]".repeat(128)}`),
+    { code: "invalid_event" },
+  );
+  assert.throws(
+    () => parseStrictJson(`${"[".repeat(128)}${"]".repeat(128)}`),
     { code: "invalid_event" },
   );
 });

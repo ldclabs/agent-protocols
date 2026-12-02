@@ -224,7 +224,11 @@ test("principal documents bind controllers only when read at their own id", () =
 });
 
 test("enforces closed delegation shapes and PrincipalDocument.links while keeping PrincipalDocument open", async () => {
-  const { validateDelegationRevokePayload, validateDelegationUse } = await import("./delegation.js");
+  const {
+    validateDelegationRevokePayload,
+    validateDelegationUse,
+    validateHistoricalDelegation,
+  } = await import("./delegation.js");
   const controller = AgentSigner.fromSeed(new Uint8Array(32).fill(49));
   const subject = AgentSigner.fromSeed(new Uint8Array(32).fill(50)).agentId();
   const baseDoc = {
@@ -283,11 +287,28 @@ test("enforces closed delegation shapes and PrincipalDocument.links while keepin
   );
   assert.throws(
     () =>
+      validatePrincipalDocument({
+        ...baseDoc,
+        extra: "not-an-object" as never,
+      }),
+    /extra must be an object/,
+  );
+  assert.throws(
+    () =>
       validateDelegationQueryRequest({
         subject,
         principal_id: baseDoc.id,
         extra: 1,
       } as never),
+    { code: "invalid_request" },
+  );
+  assert.throws(
+    () =>
+      validateDelegationQueryRequest({
+        subject,
+        principal_id: baseDoc.id,
+        cursor: "",
+      }),
     { code: "invalid_request" },
   );
   const grant = controller.signEvent(
@@ -304,6 +325,15 @@ test("enforces closed delegation shapes and PrincipalDocument.links while keepin
   assert.throws(
     () => validateDelegationUse({ ...credential, extra: 1 } as never, "https://dmsg.net", 200),
     /unknown credential field/,
+  );
+  assert.throws(
+    () =>
+      validateHistoricalDelegation(
+        { envelope: grant, accepted_at: 100, extra: 1 } as never,
+        baseDoc,
+        baseDoc.id,
+      ),
+    /unknown accepted record field/,
   );
 });
 

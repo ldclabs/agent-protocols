@@ -151,7 +151,7 @@ export function mailMessageView(
   const parts = message.parts.map((part) => {
     const bytes = decodeMailBytes(part.data);
     const text = part.media_type.startsWith("text/")
-      ? new TextDecoder().decode(bytes)
+      ? new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes)
       : undefined;
     return {
       media_type: part.media_type,
@@ -198,7 +198,9 @@ export function mailInboxItem(
   const text =
     textPart === undefined
       ? undefined
-      : new TextDecoder().decode(decodeMailBytes(textPart.data));
+      : new TextDecoder("utf-8", { ignoreBOM: true }).decode(
+          decodeMailBytes(textPart.data),
+        );
   const candidate = message.subject ?? text;
   const summary =
     candidate !== undefined && candidate.trim() !== ""

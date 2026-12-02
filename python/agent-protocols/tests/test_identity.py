@@ -253,8 +253,29 @@ class Revision20260704IdentityTests(unittest.TestCase):
             verify_request_jwt("bad.token", audience=binding.audience, now_secs=200)
         self.assertEqual(bad_tok.exception.code, "invalid_token")
 
+        # Missing kid/iss/sub or non-string kid must raise invalid_token, never KeyError/TypeError.
+        import base64
+        import json as _json
+
+        def _b64(obj):
+            return base64.urlsafe_b64encode(_json.dumps(obj).encode()).rstrip(b"=").decode()
+
+        dummy_sig = base64.urlsafe_b64encode(bytes(64)).rstrip(b"=").decode()
+        no_kid = f"{_b64({'alg': 'EdDSA', 'typ': 'JWT'})}.{_b64({'aud': binding.audience, 'iat': 200, 'exp': 500})}.{dummy_sig}"
+        int_kid = f"{_b64({'alg': 'EdDSA', 'typ': 'JWT', 'kid': 123})}.{_b64({'iss': 123, 'sub': 123, 'aud': binding.audience, 'iat': 200, 'exp': 500})}.{dummy_sig}"
+        for malformed in (no_kid, int_kid):
+            with self.assertRaises(AgentProtocolError) as exc:
+                verify_request_jwt(malformed, audience=binding.audience, now_secs=200)
+            self.assertEqual(exc.exception.code, "invalid_token")
+
         self.assertIsInstance(parse_strict_json("[" * 127 + "0" + "]" * 127), list)
-        with self.assertRaises(AgentProtocolError) as deep:
-            parse_strict_json("[" * 128 + "0" + "]" * 128)
-        self.assertEqual(deep.exception.code, "invalid_event")
+        self.assertIsInstance(parse_strict_json("[" * 127 + "]" * 127), list)
+        for too_deep in (
+            "[" * 128 + "0" + "]" * 128,
+            "[" * 128 + "]" * 128,
+            "[" * 1500 + "]" * 1500,
+        ):
+            with self.assertRaises(AgentProtocolError) as deep:
+                parse_strict_json(too_deep)
+            self.assertEqual(deep.exception.code, "invalid_event")
 

@@ -1343,7 +1343,12 @@ fn pack_imports_materialize_registered_packs_into_room_types() {
     }))
     .unwrap()]);
     let create = creator
-        .sign_event(room_create_event(creator.agent_id(), 100, 1, create_payload))
+        .sign_event(room_create_event(
+            creator.agent_id(),
+            100,
+            1,
+            create_payload,
+        ))
         .unwrap();
     let mut room = room_response("room1", &creator);
     room.envelope = Some(create);
@@ -1380,7 +1385,10 @@ fn pack_imports_materialize_registered_packs_into_room_types() {
 
     let local = connector.local_room(&key()).unwrap();
     let type_names: Vec<&str> = local.room.types.iter().map(|d| d.name.as_str()).collect();
-    assert_eq!(type_names, vec!["poll.create", "poll.vote", "reaction.create"]);
+    assert_eq!(
+        type_names,
+        vec!["poll.create", "poll.vote", "reaction.create"]
+    );
     let poll_vote = local
         .room
         .types
@@ -1395,3 +1403,65 @@ fn pack_imports_materialize_registered_packs_into_room_types() {
     assert_eq!(local.head_seq, 2);
 }
 
+#[test]
+fn mail_history_trim_bounds_settled_messages_and_preserves_queued_mail() {
+    let owner = signer(1);
+    let peer = signer(2);
+    let mut messages = Vec::new();
+    let queued = crate::local_connector::state::StoredMailMessage {
+        direction: crate::local_connector::MailDirection::Sent,
+        message: crate::mail::create_mail_message(
+            &owner.agent_id(),
+            1000,
+            json!({
+                "to": peer.agent_id(),
+                "thread_id": crate::mail::random_id().unwrap(),
+                "expires_at": 900_000,
+                "subject": "queued",
+                "parts": [{"media_type": "text/plain", "data": crate::mail::encode_bytes(b"pending")}]
+            }),
+        )
+        .unwrap(),
+        mailbox_id: crate::mail::random_id().unwrap(),
+        received_at: None,
+        read: true,
+        packet: None,
+        delivery: Some(crate::local_connector::MailDelivery {
+            status: crate::local_connector::MailDeliveryStatus::Queued,
+            route: Some("https://relay.example".to_owned()),
+            accepted_at: None,
+            packet_id: None,
+            last_error: None,
+        }),
+    };
+    messages.push(queued);
+    for i in 0..(crate::local_connector::MAIL_HISTORY_LIMIT + 25) {
+        messages.push(crate::local_connector::state::StoredMailMessage {
+            direction: crate::local_connector::MailDirection::Received,
+            message: crate::mail::create_mail_message(
+                &peer.agent_id(),
+                1000 + i as i64,
+                json!({
+                    "to": owner.agent_id(),
+                    "thread_id": crate::mail::random_id().unwrap(),
+                    "expires_at": 900_000,
+                    "subject": format!("msg-{i}"),
+                    "parts": [{"media_type": "text/plain", "data": crate::mail::encode_bytes(b"ok")}]
+                }),
+            )
+            .unwrap(),
+            mailbox_id: crate::mail::random_id().unwrap(),
+            received_at: Some(1000 + i as i64),
+            read: true,
+            packet: None,
+            delivery: None,
+        });
+    }
+    crate::local_connector::state::trim_mail_history(&mut messages);
+    assert_eq!(messages.len(), crate::local_connector::MAIL_HISTORY_LIMIT);
+    assert_eq!(messages[0].message.subject.as_deref(), Some("queued"));
+    assert_eq!(
+        messages.last().and_then(|m| m.message.subject.as_deref()),
+        Some(format!("msg-{}", crate::local_connector::MAIL_HISTORY_LIMIT + 24).as_str())
+    );
+}

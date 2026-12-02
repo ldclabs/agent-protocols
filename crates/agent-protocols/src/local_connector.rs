@@ -87,6 +87,10 @@ pub const INBOX_CLAIM_LEASE_MS: i64 = 60_000;
 pub const ROOM_HISTORY_LIMIT: usize = 1000;
 /// Inbox entries kept; acknowledged ones are forgotten first, then the oldest.
 pub const INBOX_LIMIT: usize = 1000;
+/// Settled local mail messages kept in memory; oldest settled entries are forgotten first.
+pub const MAIL_HISTORY_LIMIT: usize = 1000;
+/// Soft upper bound on retained local mail payload bytes before evicting oldest settled entries.
+pub const MAIL_HISTORY_MAX_BYTES: usize = 64 * 1024 * 1024;
 
 /// Discourse and Knowledge clients built from discovery documents, shared by
 /// every connector given a clone of it, so a host that restores a connector
@@ -1217,7 +1221,14 @@ impl LocalConnector {
         let jwt = self.request_jwt(&origin)?;
         let service = match &principal {
             Some(p) => self.principal_delegation_service(p).await?,
-            None => DelegationClient::discover_with_policy(&origin, self.http.clone(), self.network_policy.clone()).await,
+            None => {
+                DelegationClient::discover_with_policy(
+                    &origin,
+                    self.http.clone(),
+                    self.network_policy.clone(),
+                )
+                .await
+            }
         };
         let request = DelegationQueryRequest {
             subject: if principal.is_none() {
@@ -1650,7 +1661,9 @@ impl LocalConnector {
         if record.seq() > self.local_room(key)?.synced_seq + 1 {
             self.sync_room(key).await
         } else {
-            let packs = self.packs_for_records(std::slice::from_ref(&record)).await?;
+            let packs = self
+                .packs_for_records(std::slice::from_ref(&record))
+                .await?;
             let host_key = (normalize_host(&key.0), record.room_id().to_owned());
             self.apply_record_to_with_packs(&host_key, record, &packs)
         }

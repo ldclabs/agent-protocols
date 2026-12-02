@@ -817,5 +817,25 @@ test("enforces closed Discourse payload shapes and even-backslash end anchors", 
       }),
     /non-empty role list/,
   );
+
+  // Mutating a schema object in place must not reuse a stale compiled validator.
+  const mutableSchema: Record<string, unknown> = {
+    type: "object",
+    required: ["a"],
+    properties: { a: { type: "string" } },
+    additionalProperties: false,
+  };
+  const reg1 = TypeRegistry.fromDeclarations([
+    { type: "x.mut", kind: "message", title: "Mut", schema: mutableSchema },
+  ]);
+  reg1.validatePayload("x.mut", { a: "ok" });
+  mutableSchema.properties = { a: { type: "integer" } };
+  const reg2 = TypeRegistry.fromDeclarations([
+    { type: "x.mut", kind: "message", title: "Mut", schema: mutableSchema },
+  ]);
+  reg2.validatePayload("x.mut", { a: 42 });
+  assert.throws(() => reg2.validatePayload("x.mut", { a: "ok" }), {
+    code: "payload_schema_violation",
+  });
 });
 

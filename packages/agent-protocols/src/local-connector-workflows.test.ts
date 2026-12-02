@@ -226,7 +226,7 @@ test("delegation pages and controller enumeration preserve authority and complet
       }
       return q.cursor
         ? json({ result: [credential] })
-        : json({ result: [], next_cursor: "second" });
+        : json({ result: [credential], next_cursor: "second" });
     }
     if (u.pathname === "/v1/delegations/del/events")
       return json({ result: [{ envelope, accepted_at: 101 }] });

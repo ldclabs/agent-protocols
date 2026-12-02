@@ -47,6 +47,11 @@ def check_connector_catalog_and_bundled_schemas() -> None:
         check=True,
     )
     knowledge_doc = json.loads((ROOT / "docs/protocols/agent-knowledge/1.0.schema.json").read_text(encoding="utf-8"))
+    knowledge_rs = json.loads(
+        (ROOT / "crates/agent-protocols/src/knowledge/schema.json").read_text(encoding="utf-8")
+    )
+    if knowledge_rs != knowledge_doc:
+        fail("rust bundled knowledge/schema.json differs from docs/protocols/agent-knowledge/1.0.schema.json")
     knowledge_py = json.loads(
         (ROOT / "python/agent-protocols/src/agent_protocols/knowledge.schema.json").read_text(encoding="utf-8")
     )
@@ -54,6 +59,11 @@ def check_connector_catalog_and_bundled_schemas() -> None:
         fail("python bundled knowledge.schema.json differs from docs/protocols/agent-knowledge/1.0.schema.json")
 
     mail_doc = json.loads((ROOT / "docs/protocols/agent-mail/1.0.schema.json").read_text(encoding="utf-8"))
+    mail_rs = json.loads(
+        (ROOT / "crates/agent-protocols/src/mail/schema.json").read_text(encoding="utf-8")
+    )
+    if mail_rs != mail_doc:
+        fail("rust bundled mail/schema.json differs from docs/protocols/agent-mail/1.0.schema.json")
     mail_py = json.loads(
         (ROOT / "python/agent-protocols/src/agent_protocols/mail.schema.json").read_text(encoding="utf-8")
     )
@@ -155,6 +165,23 @@ def check_bilingual_specs() -> int:
             fail(
                 f"numbered section heading mismatch between {en_path.relative_to(ROOT)} and {zh_path.relative_to(ROOT)}: "
                 f"{en_headings} != {zh_headings}"
+            )
+        en_appendix_re = re.compile(r"^(#+)\s+Appendix\s+([A-Z])\b")
+        zh_appendix_re = re.compile(r"^(#+)\s+附录\s*([A-Z])\b")
+        en_appendices = [
+            (m.group(1), m.group(2))
+            for line in en_text.splitlines()
+            if (m := en_appendix_re.match(line))
+        ]
+        zh_appendices = [
+            (m.group(1), m.group(2))
+            for line in zh_text.splitlines()
+            if (m := zh_appendix_re.match(line))
+        ]
+        if en_appendices != zh_appendices:
+            fail(
+                f"appendix heading mismatch between {en_path.relative_to(ROOT)} and {zh_path.relative_to(ROOT)}: "
+                f"{en_appendices} != {zh_appendices}"
             )
         pairs += 1
     return pairs

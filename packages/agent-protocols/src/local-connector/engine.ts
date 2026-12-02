@@ -231,6 +231,7 @@ import {
   materializeCreator,
   membershipFilter,
   recordAdvancesRoomHead,
+  recordBySeq,
   validateNextRecord,
   validateRecordBasePrecondition,
 } from "./projection.js";
@@ -287,6 +288,10 @@ export const INBOX_CLAIM_LEASE_MS = 60_000;
 export const ROOM_HISTORY_LIMIT = 1000;
 /** Inbox entries kept; acknowledged ones are forgotten first, then the oldest. */
 export const INBOX_LIMIT = 1000;
+/** Settled local mail messages kept in memory; oldest settled entries are forgotten first. */
+export const MAIL_HISTORY_LIMIT = 1000;
+/** Soft upper bound on retained local mail payload bytes before evicting oldest settled entries. */
+export const MAIL_HISTORY_MAX_BYTES = 64 * 1024 * 1024;
 /** `max_packet_bytes` of a new mailbox. */
 const DEFAULT_MAX_PACKET_BYTES = 262_144;
 /** Default message lifetime, bounded by the card's `receive_until`. */
@@ -457,6 +462,31 @@ function trimInbox(inbox: Map<string, InboxEntry>): void {
       compareStrings(aId, bId),
   );
   for (const [id] of order.slice(0, excess)) inbox.delete(id);
+}
+
+function storedMailBytes(stored: StoredMailMessage): number {
+  let total = stored.message.subject?.length ?? 0;
+  for (const part of stored.message.parts) {
+    total +=
+      part.data.length + part.media_type.length + (part.name?.length ?? 0);
+  }
+  if (stored.packet) total += stored.packet.event.payload.ciphertext.length;
+  return total;
+}
+
+/** Evicts oldest settled (non-queued) local mail messages beyond count or byte limits. */
+function trimMailHistory(messages: StoredMailMessage[]): void {
+  let totalBytes = 0;
+  for (const stored of messages) totalBytes += storedMailBytes(stored);
+  while (
+    messages.length > MAIL_HISTORY_LIMIT ||
+    totalBytes > MAIL_HISTORY_MAX_BYTES
+  ) {
+    const idx = messages.findIndex((stored) => !isQueued(stored));
+    if (idx < 0) break;
+    totalBytes -= storedMailBytes(messages[idx]);
+    messages.splice(idx, 1);
+  }
 }
 
 // ── Room metadata getters: prefer the host-materialized value, fall back to
@@ -659,12 +689,8 @@ export class LocalConnector {
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.discovery = options.discoveryCache ?? new DiscoveryCache();
     this.mailPersistence = options.mailPersistence;
-    const {
-      timeoutMs,
-      maxResponseBytes,
-      allowUrl,
-      publicNetworkOnly,
-    } = options;
+    const { timeoutMs, maxResponseBytes, allowUrl, publicNetworkOnly } =
+      options;
     this.httpOptions =
       timeoutMs !== undefined ||
       maxResponseBytes !== undefined ||
@@ -765,6 +791,7 @@ export class LocalConnector {
     state.mail.pins = new MailCardCache({ version: 1, pins: doc.mail.pins });
     state.mail.blockedSenders = new Set(doc.mail.blocked_senders);
     state.mail.messages = doc.mail.messages;
+    trimMailHistory(state.mail.messages);
     const connector = new LocalConnector(signer, { ...options, state });
     connector.nonces = nonces;
     return connector;
@@ -905,13 +932,21 @@ export class LocalConnector {
     }
     entry.host = normalized;
     entry.room = room;
-    if ((entry.room.types ?? []).length === 0 && entry.room.envelope?.event.payload.types) {
+    if (
+      (entry.room.types ?? []).length === 0 &&
+      entry.room.envelope?.event.payload.types
+    ) {
       const packs = this.bundledPacks();
       const available = entry.room.envelope.event.payload.types.filter(
-        (decl) => !("pack" in decl && decl.pack !== undefined) || decl.pack in packs,
+        (decl) =>
+          !("pack" in decl && decl.pack !== undefined) ||
+          Object.hasOwn(packs, decl.pack),
       );
       try {
-        entry.room.types = TypeRegistry.fromDeclarations(available, packs).definitions();
+        entry.room.types = TypeRegistry.fromDeclarations(
+          available,
+          packs,
+        ).definitions();
       } catch {
         // Invalid declarations will be rejected during record verification/projection.
       }
@@ -1240,10 +1275,7 @@ export class LocalConnector {
     limit: number,
     jwt?: string,
   ): Promise<Uint8Array> {
-    const cap = Math.min(
-      limit,
-      this.httpOptions?.maxResponseBytes ?? limit,
-    );
+    const cap = Math.min(limit, this.httpOptions?.maxResponseBytes ?? limit);
     const response = await this.connectorResponse(url, jwt);
     const bytes = await readBoundedBytes(response, cap);
     if (!response.ok) {
@@ -2716,9 +2748,11 @@ export class LocalConnector {
     seq: number,
     previousHeadSeq: number,
   ): number {
-    for (let s = seq - 1; s > 0; s--) {
-      const record = room.records.find((candidate) => candidate.seq === s);
-      if (record && recordAdvancesRoomHead(room, record)) return s;
+    for (let i = room.records.length - 1; i >= 0; i--) {
+      const record = room.records[i];
+      if (record.seq < seq && recordAdvancesRoomHead(room, record)) {
+        return record.seq;
+      }
     }
     // A room snapshot may provide a verified head without its older records.
     return previousHeadSeq < seq ? previousHeadSeq : 0;
@@ -2963,9 +2997,7 @@ export class LocalConnector {
   private presentHead(room: LocalRoomState, seq: number): void {
     if (seq <= 0) return;
     const hash =
-      seq === room.headSeq
-        ? room.headHash
-        : room.records.find((record) => record.seq === seq)?.hash;
+      seq === room.headSeq ? room.headHash : recordBySeq(room, seq)?.hash;
     if (hash === undefined) return;
     room.presentedSeq = seq;
     room.presentedHash = hash;
@@ -2974,10 +3006,13 @@ export class LocalConnector {
   /** Presents the latest head-advancing record at or before `seq`, if it moves the presented head forward. */
   private presentThrough(room: LocalRoomState, seq: number): void {
     const base = room.presentedSeq ?? 0;
-    for (let s = Math.min(seq, room.syncedSeq); s > base; s--) {
-      const record = room.records.find((candidate) => candidate.seq === s);
-      if (record && recordAdvancesRoomHead(room, record)) {
-        room.presentedSeq = s;
+    const upper = Math.min(seq, room.syncedSeq);
+    if (upper <= base) return;
+    for (let i = room.records.length - 1; i >= 0; i--) {
+      const record = room.records[i];
+      if (record.seq <= base) break;
+      if (record.seq <= upper && recordAdvancesRoomHead(room, record)) {
+        room.presentedSeq = record.seq;
         room.presentedHash = record.hash;
         return;
       }
@@ -3414,6 +3449,7 @@ export class LocalConnector {
     const status = await this.deliver(stored, card);
     const view = mailMessageView(stored, false);
     this.state.mail.messages.push(stored);
+    trimMailHistory(this.state.mail.messages);
     return { status, message: view };
   }
 
@@ -3796,6 +3832,7 @@ export class LocalConnector {
     };
     this.insertInbox(mailInboxItem(message, now));
     this.state.mail.messages.push(stored);
+    trimMailHistory(this.state.mail.messages);
     return { stored: mailMessageView(stored, false) };
   }
 
@@ -3840,6 +3877,7 @@ export class LocalConnector {
     mail.messages = mail.messages.filter(
       (stored) => now < stored.message.expires_at,
     );
+    trimMailHistory(mail.messages);
   }
 
   private replyParent(

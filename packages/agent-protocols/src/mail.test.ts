@@ -762,8 +762,18 @@ test("Mail relay orders snapshots by seq, enforces tombstone quotas and tolerate
   const snap = relay2.snapshot();
   snap.mailboxes[0].last_seq = 2;
   snap.mailboxes[0].packets = [
-    { packet_id: "z".repeat(43).slice(0, 43), packet: p2, accepted_at: now, seq: 2 },
-    { packet_id: "a".repeat(43).slice(0, 43), packet: p1, accepted_at: now, seq: 1 },
+    {
+      packet_id: "z".repeat(43).slice(0, 43),
+      packet: p2,
+      accepted_at: now,
+      seq: 2,
+    },
+    {
+      packet_id: "a".repeat(43).slice(0, 43),
+      packet: p1,
+      accepted_at: now,
+      seq: 1,
+    },
   ];
   // Swap IDs so lexicographic packet_id order opposes seq order: z... has seq 1, a... has seq 2.
   snap.mailboxes[0].packets = [
@@ -782,6 +792,22 @@ test("Mail relay orders snapshots by seq, enforces tombstone quotas and tolerate
     restored.snapshot().mailboxes[0].packets.map((r) => r.seq),
     [1, 2],
   );
+  // Corrupt snapshots (seq > last_seq, seq === 0, duplicate seq) must be rejected.
+  const badSeq = structuredClone(snap);
+  badSeq.mailboxes[0].packets[0].seq = 5;
+  assert.throws(() => m.MailRelayStore.fromSnapshot(badSeq), {
+    code: "invalid_request",
+  });
+  const zeroSeq = structuredClone(snap);
+  zeroSeq.mailboxes[0].packets[1].seq = 0;
+  assert.throws(() => m.MailRelayStore.fromSnapshot(zeroSeq), {
+    code: "invalid_request",
+  });
+  const dupSeq = structuredClone(snap);
+  dupSeq.mailboxes[0].packets[0].seq = 1;
+  assert.throws(() => m.MailRelayStore.fromSnapshot(dupSeq), {
+    code: "invalid_request",
+  });
 
   // Owner JWT tolerates up to 60s future iat skew and rejects 61s.
   const skewedOk = signer.signRequestJwt({
@@ -804,4 +830,3 @@ test("Mail relay orders snapshots by seq, enforces tombstone quotas and tolerate
     { code: "invalid_token" },
   );
 });
-

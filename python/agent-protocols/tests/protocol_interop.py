@@ -221,6 +221,18 @@ def produce(slot: int) -> dict[str, Any]:
         },
     )
     mail_packet = encrypt_mail(mail_message, mail_card, sender, 1, now_ms=NOW_MS + 200)
+    mail_message_2 = create_mail_message(
+        sender_id,
+        NOW_MS + 205,
+        {
+            "to": owner_id,
+            "thread_id": new_mail_id(),
+            "expires_at": NOW_MS + 86_400_000,
+            "subject": f"Mail {slot} follow-up",
+            "parts": [mail_part("text/plain", "second packet")],
+        },
+    )
+    mail_packet_2 = encrypt_mail(mail_message_2, mail_card, sender, 2, now_ms=NOW_MS + 205)
     muted_packet = encrypt_mail(
         create_mail_message(
             muted_id,
@@ -248,6 +260,7 @@ def produce(slot: int) -> dict[str, Any]:
     relay = MailRelayStore(RELAY_ORIGIN)
     relay.publish(mail_card, now_ms=NOW_MS + 100)
     relay.deliver(mailbox_id, mail_packet, now_ms=NOW_MS + 300)
+    relay.deliver(mailbox_id, mail_packet_2, now_ms=NOW_MS + 305)
 
     return {
         "slot": slot,
@@ -343,7 +356,18 @@ def verify(bundle: dict[str, Any]) -> dict[str, Any]:
     relay_jwt = owner_signer.sign_request_jwt(
         create_request_jwt_claims(owner_id, RequestBinding.create(RELAY_ORIGIN), NOW_SECS, 300)
     )
-    assert len(relay.list(bundle["mailbox_id"], relay_jwt, now_ms=NOW_MS + 2_000)["result"]) == 1
+    page1 = relay.list(bundle["mailbox_id"], relay_jwt, limit=1, now_ms=NOW_MS + 2_000)
+    assert len(page1["result"]) == 1 and page1["result"][0]["seq"] == 1
+    assert page1.get("next_cursor") == "1"
+    page2 = relay.list(
+        bundle["mailbox_id"],
+        relay_jwt,
+        limit=1,
+        cursor=page1["next_cursor"],
+        now_ms=NOW_MS + 2_000,
+    )
+    assert len(page2["result"]) == 1 and page2["result"][0]["seq"] == 2
+    assert "next_cursor" not in page2
 
     return {"ok": True, "connector_checked": False}
 

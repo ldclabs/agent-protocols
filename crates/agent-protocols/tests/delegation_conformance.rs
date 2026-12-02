@@ -483,9 +483,18 @@ fn credential_verification_binds_grant_fields_and_preserves_service_metadata() {
 fn closed_delegation_shapes_and_principal_links() {
     let mut doc_json = serde_json::to_value(document()).unwrap();
     doc_json["links"] = json!([{"name": "Website", "url": "https://example.com", "rel": "me"}]);
+    doc_json["extra"] = json!({"team": "core"});
     doc_json["custom_extension"] = json!({"ok": true});
     let parsed: PrincipalDocument = serde_json::from_value(doc_json.clone()).unwrap();
     validate_principal_document(&parsed).unwrap();
+    assert_eq!(parsed.extra.get("team"), Some(&json!("core")));
+    let round_tripped = serde_json::to_value(&parsed).unwrap();
+    assert_eq!(round_tripped["extra"]["team"], json!("core"));
+    assert!(round_tripped.get("team").is_none());
+
+    let mut bad_extra = doc_json.clone();
+    bad_extra["extra"] = json!("not-an-object");
+    assert!(serde_json::from_value::<PrincipalDocument>(bad_extra).is_err());
 
     let mut bad_link = doc_json.clone();
     bad_link["links"] = json!([{"name": "Website", "url": "javascript:alert(1)", "rel": "me"}]);
@@ -508,5 +517,18 @@ fn closed_delegation_shapes_and_principal_links() {
         json!({"subject": signer().agent_id(), "principal_id": ID, "extra": 1})
     )
     .is_err());
+    assert_eq!(
+        validate_delegation_query_request(
+            &DelegationQueryRequest {
+                subject: Some(signer().agent_id()),
+                principal_id: Some(ID.to_owned()),
+                cursor: Some(String::new()),
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap_err()
+        .code(),
+        Some("invalid_request")
+    );
 }
-

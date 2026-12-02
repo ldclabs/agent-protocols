@@ -399,7 +399,7 @@ test("DelegationClient uses unreserved delegation ids unencoded and rejects othe
 });
 
 test("delegation history stops on a repeated cursor", async () => {
-  const page = { body: { result: [], next_cursor: "same" } };
+  const page = { body: { result: [{ n: 1 }], next_cursor: "same" } };
   const { fetchImpl, calls } = makeFetch([page, page]);
   await assert.rejects(
     new DelegationClient(PRINCIPAL_ID, fetchImpl).allDelegationEvents("del_1"),
@@ -937,14 +937,12 @@ test("public network classifier and outbound HTTP guards enforce size caps, pagi
   );
 
   validateListResponse({ result: [1] });
-  assert.throws(
-    () => validateListResponse({ result: [], next_cursor: "c1" }),
-    { code: "invalid_response" },
-  );
-  assert.throws(
-    () => validateListResponse({ result: [1], next_cursor: "" }),
-    { code: "invalid_response" },
-  );
+  assert.throws(() => validateListResponse({ result: [], next_cursor: "c1" }), {
+    code: "invalid_response",
+  });
+  assert.throws(() => validateListResponse({ result: [1], next_cursor: "" }), {
+    code: "invalid_response",
+  });
 
   const oversized = (async () =>
     new Response(JSON.stringify({ data: "x".repeat(512) }), {
@@ -968,7 +966,8 @@ test("public network classifier and outbound HTTP guards enforce size caps, pagi
     code: "invalid_request",
   });
   await assert.rejects(
-    () => cappedProfile.getProfiles(Array.from({ length: 1001 }, () => AGENT_ID)),
+    () =>
+      cappedProfile.getProfiles(Array.from({ length: 1001 }, () => AGENT_ID)),
     { code: "invalid_request" },
   );
 
@@ -982,8 +981,8 @@ test("public network classifier and outbound HTTP guards enforce size caps, pagi
     code: "invalid_request",
   });
   await assert.rejects(() => discourse.publicRooms({ cursor: "" }), {
-    code: "invalid_request" },
-  );
+    code: "invalid_request",
+  });
 
   const publicOnlyKnowledge = new KnowledgeClient(
     "https://api.example.com",
@@ -992,8 +991,8 @@ test("public network classifier and outbound HTTP guards enforce size caps, pagi
     { publicNetworkOnly: true },
   );
   await assert.rejects(() => publicOnlyKnowledge.query({ limit: 0 }), {
-    code: "invalid_request" },
-  );
+    code: "invalid_request",
+  });
 
   const nonPublicOrigin = `https://${rfc1918A}`;
   const privateProfile = new ProfileClient(
@@ -1024,6 +1023,36 @@ test("public network classifier and outbound HTTP guards enforce size caps, pagi
       }),
     { code: "permission_denied" },
   );
+
+  const emptyWithCursor: FetchLike = async () =>
+    new Response(JSON.stringify({ result: [], next_cursor: "c1" }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  await assert.rejects(
+    () =>
+      new ProfileClient(
+        "https://api.example.com",
+        emptyWithCursor,
+      ).profileEvents(AGENT_ID),
+    { code: "invalid_response" },
+  );
+  await assert.rejects(
+    () =>
+      new DiscourseClient(
+        "https://api.example.com",
+        emptyWithCursor,
+      ).publicRooms(),
+    { code: "invalid_response" },
+  );
+  await assert.rejects(
+    () =>
+      new DelegationClient(
+        "https://api.example.com",
+        emptyWithCursor,
+      ).delegationEvents("del_1"),
+    { code: "invalid_response" },
+  );
+  assert.equal(isPublicIpLiteral("3fff::1"), false);
+  assert.equal(isPublicIpLiteral("::ffff:0:0:1.1.1.1"), false);
 });
-
-

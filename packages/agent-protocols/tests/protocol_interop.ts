@@ -78,11 +78,19 @@ async function produce(slot: number) {
   ];
 
   const jwt = owner.signRequestJwt(
-    createRequestJwtClaims(ownerId, createRequestBinding(SERVICE_ORIGIN), NOW_SECS, 300),
+    createRequestJwtClaims(
+      ownerId,
+      createRequestBinding(SERVICE_ORIGIN),
+      NOW_SECS,
+      300,
+    ),
   );
 
   const profileV1 = owner.signEvent(
-    profileUpdateEvent(ownerId, NOW_MS, 1, { id: ownerId, name: `Agent ${slot} v1` }),
+    profileUpdateEvent(ownerId, NOW_MS, 1, {
+      id: ownerId,
+      name: `Agent ${slot} v1`,
+    }),
   );
   const profileV2 = owner.signEvent(
     profileUpdateEvent(ownerId, NOW_MS + 100, 2, {
@@ -102,7 +110,14 @@ async function produce(slot: number) {
     updated_at: NOW_MS,
     delegation_service: DELEGATION_ORIGIN,
     x_org_meta: "interop-v1",
-    controllers: [{ id: ownerId, source: "local" as const, valid_from: 0, delegation: "*" as const }],
+    controllers: [
+      {
+        id: ownerId,
+        source: "local" as const,
+        valid_from: 0,
+        delegation: "*" as const,
+      },
+    ],
   } as PrincipalDocument;
   validatePrincipalDocument(principalDoc);
   const grantEnvelope = owner.signEvent(
@@ -155,10 +170,19 @@ async function produce(slot: number) {
     rec1.hash,
     NOW_MS + 30,
     owner.signEvent(
-      discourseEvent("interop.note", ownerId, NOW_MS + 20, 11, roomId, 1, rec1.hash, {
-        note: "cross-sdk",
-        severity: 2,
-      }),
+      discourseEvent(
+        "interop.note",
+        ownerId,
+        NOW_MS + 20,
+        11,
+        roomId,
+        1,
+        rec1.hash,
+        {
+          note: "cross-sdk",
+          severity: 2,
+        },
+      ),
     ),
   );
 
@@ -173,7 +197,10 @@ async function produce(slot: number) {
       basis: "Interop suite",
     }),
   );
-  const kstore = new KnowledgeStore({ service: KNOWLEDGE_ORIGIN, clock: () => NOW_MS + 500 });
+  const kstore = new KnowledgeStore({
+    service: KNOWLEDGE_ORIGIN,
+    clock: () => NOW_MS + 500,
+  });
   const knowledgeRecord = kstore.submit(knowledgeEnvelope);
 
   const mailKey = MailEncryptionKey.generate();
@@ -199,7 +226,27 @@ async function produce(slot: number) {
     subject: `Mail ${slot}`,
     parts: [mailTextPart("hello interop")],
   });
-  const mailPacket = await sealMailPacket(mailMessage, mailCard, sender, 1, NOW_MS + 200);
+  const mailPacket = await sealMailPacket(
+    mailMessage,
+    mailCard,
+    sender,
+    1,
+    NOW_MS + 200,
+  );
+  const mailMessage2 = createMailMessage(senderId, NOW_MS + 205, {
+    to: ownerId,
+    thread_id: newMailId(),
+    expires_at: NOW_MS + 86_400_000,
+    subject: `Mail ${slot} follow-up`,
+    parts: [mailTextPart("second packet")],
+  });
+  const mailPacket2 = await sealMailPacket(
+    mailMessage2,
+    mailCard,
+    sender,
+    2,
+    NOW_MS + 205,
+  );
   const mutedPacket = await sealMailPacket(
     createMailMessage(mutedId, NOW_MS + 210, {
       to: ownerId,
@@ -223,6 +270,7 @@ async function produce(slot: number) {
   const relay = new MailRelayStore(RELAY_ORIGIN, { clock: () => NOW_MS + 100 });
   relay.publish(mailCard, NOW_MS + 100);
   relay.deliver(mailboxId, mailPacket, NOW_MS + 300);
+  relay.deliver(mailboxId, mailPacket2, NOW_MS + 305);
 
   const connector = new LocalConnector(owner);
   connector.addHost({ host: DISCOURSE_ORIGIN, allowed: true });
@@ -317,11 +365,17 @@ async function verify(bundle: Record<string, any>) {
   registry.validatePayload("interop.note", records[1].envelope.event.payload);
 
   validateKnowledgeEnvelope(bundle.knowledge_envelope);
-  const kstore = new KnowledgeStore({ service: KNOWLEDGE_ORIGIN, clock: () => NOW_MS + 500 });
+  const kstore = new KnowledgeStore({
+    service: KNOWLEDGE_ORIGIN,
+    clock: () => NOW_MS + 500,
+  });
   assert.equal(kstore.submit(bundle.knowledge_envelope).seq, 1);
 
   const cardCache = MailCardCache.fromSnapshot(bundle.mail_card_cache_snapshot);
-  assert.equal(cardCache.get(ownerId, bundle.mailbox_id)?.hash, bundle.mail_card.hash);
+  assert.equal(
+    cardCache.get(ownerId, bundle.mailbox_id)?.hash,
+    bundle.mail_card.hash,
+  );
 
   const keyring = MailKeyring.fromSnapshot(bundle.mail_keyring_snapshot);
   assert.deepEqual(
@@ -330,10 +384,18 @@ async function verify(bundle: Record<string, any>) {
   );
 
   const inbox = MailInbox.fromSnapshot(keyring, bundle.mail_inbox_snapshot);
-  assert.equal(inbox.has(bundle.sender_id, bundle.mail_message.message_id), true);
   assert.equal(
-    (await inbox.accept(bundle.mail_packet as MailPacket, NOW_MS + 2_000, bundle.mail_packet.hash))
-      .kind,
+    inbox.has(bundle.sender_id, bundle.mail_message.message_id),
+    true,
+  );
+  assert.equal(
+    (
+      await inbox.accept(
+        bundle.mail_packet as MailPacket,
+        NOW_MS + 2_000,
+        bundle.mail_packet.hash,
+      )
+    ).kind,
     "duplicate",
   );
   await assert.rejects(
@@ -345,13 +407,35 @@ async function verify(bundle: Record<string, any>) {
     clock: () => NOW_MS + 2_000,
   });
   const relayJwt = ownerSigner.signRequestJwt(
-    createRequestJwtClaims(ownerId, createRequestBinding(RELAY_ORIGIN), NOW_SECS, 300),
+    createRequestJwtClaims(
+      ownerId,
+      createRequestBinding(RELAY_ORIGIN),
+      NOW_SECS,
+      300,
+    ),
   );
-  assert.equal(relay.list(bundle.mailbox_id, relayJwt, { now: NOW_MS + 2_000 }).result.length, 1);
+  const page1 = relay.list(bundle.mailbox_id, relayJwt, {
+    limit: 1,
+    now: NOW_MS + 2_000,
+  });
+  assert.equal(page1.result.length, 1);
+  assert.equal(page1.result[0].seq, 1);
+  assert.equal(page1.next_cursor, "1");
+  const page2 = relay.list(bundle.mailbox_id, relayJwt, {
+    limit: 1,
+    cursor: page1.next_cursor,
+    now: NOW_MS + 2_000,
+  });
+  assert.equal(page2.result.length, 1);
+  assert.equal(page2.result[0].seq, 2);
+  assert.equal(page2.next_cursor, undefined);
 
   let connectorChecked = false;
   if (bundle.connector_snapshot) {
-    const restored = LocalConnector.fromSnapshot(ownerSigner, bundle.connector_snapshot);
+    const restored = LocalConnector.fromSnapshot(
+      ownerSigner,
+      bundle.connector_snapshot,
+    );
     if (bundle.connector_mail_keys_snapshot) {
       restored.restoreMailKeys(bundle.connector_mail_keys_snapshot);
     }

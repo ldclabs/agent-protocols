@@ -174,6 +174,11 @@ def validate_principal_document(document: PrincipalDocument) -> None:
             _validate_non_empty(link.get("name"), "link.name")
             _validate_non_empty(link.get("rel"), "link.rel")
             _validate_http_or_https_url(link.get("url"), "link.url")
+    for text_field in ("type", "name", "description"):
+        if text_field in document and not isinstance(document[text_field], str):
+            _fail(f"{text_field} must be a string")
+    if "extra" in document and not isinstance(document["extra"], dict):
+        _fail("extra must be an object")
     if "avatar_url" in document:
         _validate_https_url(document["avatar_url"], "avatar_url")
     if "delegation_service" in document:
@@ -286,8 +291,8 @@ def validate_delegation_query_request(
     limit = request.get("limit")
     if limit is not None and (type(limit) is not int or limit < 1 or limit > 2**53 - 1):
         raise AgentProtocolError("invalid_request", "limit must be a positive integer")
-    if request.get("cursor") is not None and not isinstance(request["cursor"], str):
-        raise AgentProtocolError("invalid_request", "cursor must be a string")
+    if request.get("cursor") is not None and (not isinstance(request["cursor"], str) or not request["cursor"]):
+        raise AgentProtocolError("invalid_request", "cursor must be a non-empty string")
 
 
 def validate_delegation_revoke_payload(payload: DelegationRevokePayload) -> None:
@@ -393,6 +398,9 @@ def validate_historical_delegation(record: DelegationRecord, document: Principal
                                    previous: DelegationCredential | None = None) -> None:
     """Uses caller-trusted acceptance evidence, never an event's self-reported
     time as proof. Current status and application constraints are separate checks."""
+    if not isinstance(record, dict):
+        _fail("accepted record must be an object")
+    _closed_fields(record, ("envelope", "accepted_at"), "accepted record")
     validate_delegation_envelope(record["envelope"])
     validate_principal_resolution(document, resolved_url)
     _authority(record["envelope"]["event"], document, record.get("accepted_at"), previous, True)

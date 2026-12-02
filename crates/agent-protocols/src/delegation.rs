@@ -164,7 +164,7 @@ pub struct PrincipalDocument {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegation_service: Option<String>,
     pub updated_at: i64,
-    #[serde(default, flatten)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra: BTreeMap<String, Value>,
 }
 
@@ -542,10 +542,19 @@ pub fn validate_delegation_query_request(
     if let Some(id) = &request.id {
         validate_delegation_id(id)?;
     }
-    if matches!(request.limit, Some(0)) {
+    if request
+        .limit
+        .is_some_and(|limit| limit == 0 || limit as u64 > crate::identity::MAX_SAFE_NONCE)
+    {
         return Err(SdkError::protocol(
             "invalid_request",
             "limit must be a positive integer",
+        ));
+    }
+    if request.cursor.as_deref() == Some("") {
+        return Err(SdkError::protocol(
+            "invalid_request",
+            "cursor must not be empty",
         ));
     }
     Ok(())

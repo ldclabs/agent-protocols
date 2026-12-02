@@ -296,6 +296,17 @@ export function validatePrincipalDocument(document: PrincipalDocument): void {
       validateHttpOrHttpsUrl(link.url, "link.url");
     }
   }
+  if (document.type !== undefined && typeof document.type !== "string")
+    fail("type must be a string");
+  if (document.name !== undefined && typeof document.name !== "string")
+    fail("name must be a string");
+  if (
+    document.description !== undefined &&
+    typeof document.description !== "string"
+  )
+    fail("description must be a string");
+  if (document.extra !== undefined && !isRecord(document.extra))
+    fail("extra must be an object");
   if (document.avatar_url !== undefined)
     validateHttpsUrl(document.avatar_url, "avatar_url");
   if (document.delegation_service !== undefined)
@@ -456,8 +467,11 @@ export function validateDelegationQueryRequest(
   ) {
     throw protocolError("invalid_request", "limit must be a positive integer");
   }
-  if (request.cursor !== undefined && typeof request.cursor !== "string") {
-    throw protocolError("invalid_request", "cursor must be a string");
+  if (
+    request.cursor !== undefined &&
+    (typeof request.cursor !== "string" || request.cursor === "")
+  ) {
+    throw protocolError("invalid_request", "cursor must be a non-empty string");
   }
 }
 
@@ -602,6 +616,8 @@ export function validateHistoricalDelegation(
   resolvedUrl: string,
   previous?: DelegationCredential,
 ): void {
+  if (!isRecord(record)) fail("accepted record must be an object");
+  closedFields(record, ["envelope", "accepted_at"], "accepted record");
   validateDelegationEnvelope(record.envelope);
   validatePrincipalResolution(document, resolvedUrl);
   checkAuthority(
@@ -990,7 +1006,8 @@ function validateHttpsUrl(value: unknown, field: string): void {
   }
   try {
     const url = new URL(value);
-    if (url.protocol !== "https:" || !url.hostname) throw new Error("not https");
+    if (url.protocol !== "https:" || !url.hostname)
+      throw new Error("not https");
   } catch {
     throw protocolError("invalid_url", `${field} must be an HTTPS URL`);
   }
@@ -1002,7 +1019,10 @@ function validateHttpOrHttpsUrl(value: unknown, field: string): void {
   }
   try {
     const url = new URL(value);
-    if ((url.protocol !== "https:" && url.protocol !== "http:") || !url.hostname)
+    if (
+      (url.protocol !== "https:" && url.protocol !== "http:") ||
+      !url.hostname
+    )
       throw new Error("not http(s)");
   } catch {
     throw protocolError("invalid_url", `${field} must be an HTTP(S) URL`);

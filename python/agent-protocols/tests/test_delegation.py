@@ -208,6 +208,7 @@ class Revision20260704DelegationTests(unittest.TestCase):
             validate_delegation_query_request,
             validate_delegation_revoke_payload,
             validate_delegation_use,
+            validate_historical_delegation,
             validate_principal_document,
         )
         from agent_protocols.errors import AgentProtocolError
@@ -251,9 +252,16 @@ class Revision20260704DelegationTests(unittest.TestCase):
                 {"id": "del_1", "principal_id": doc["id"], "extra": 1}
             )
         with self.assertRaises(AgentProtocolError):
+            validate_principal_document({**doc, "extra": "not-an-object"})
+        with self.assertRaises(AgentProtocolError):
             validate_delegation_query_request(
                 {"subject": subject, "principal_id": doc["id"], "extra": 1}
             )
+        with self.assertRaises(AgentProtocolError) as empty_cursor:
+            validate_delegation_query_request(
+                {"subject": subject, "principal_id": doc["id"], "cursor": ""}
+            )
+        self.assertEqual(empty_cursor.exception.code, "invalid_request")
         grant = controller.sign_event(
             delegation_grant_event(
                 controller.agent_id(),
@@ -272,4 +280,10 @@ class Revision20260704DelegationTests(unittest.TestCase):
         validate_delegation_use(credential, "https://dmsg.net", 200)
         with self.assertRaises(AgentProtocolError):
             validate_delegation_use({**credential, "extra": 1}, "https://dmsg.net", 200)
+        with self.assertRaises(AgentProtocolError):
+            validate_historical_delegation(
+                {"envelope": grant, "accepted_at": 100, "extra": 1},
+                doc,
+                doc["id"],
+            )
 

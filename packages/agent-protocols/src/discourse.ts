@@ -905,10 +905,7 @@ export function validatePackImport(declaration: PackImport): void {
   }
   for (const key of Object.keys(declaration)) {
     if (!PACK_IMPORT_FIELDS.includes(key)) {
-      throw protocolError(
-        "invalid_event",
-        `unknown pack import field: ${key}`,
-      );
+      throw protocolError("invalid_event", `unknown pack import field: ${key}`);
     }
   }
   const hasUse = declaration.use !== undefined;
@@ -921,14 +918,20 @@ export function validatePackImport(declaration: PackImport): void {
         "pack import requires either use, or pack with digest",
       );
     }
-    if (typeof declaration.use !== "string" || !isRegisteredPackId(declaration.use)) {
+    if (
+      typeof declaration.use !== "string" ||
+      !isRegisteredPackId(declaration.use)
+    ) {
       throw protocolError(
         "invalid_event",
         `invalid registered pack id: ${declaration.use}`,
       );
     }
   } else if (hasExternal) {
-    if (typeof declaration.pack !== "string" || !/^https:\/\//.test(declaration.pack)) {
+    if (
+      typeof declaration.pack !== "string" ||
+      !/^https:\/\//.test(declaration.pack)
+    ) {
       throw protocolError(
         "invalid_event",
         "external pack must be an HTTPS URL",
@@ -1390,8 +1393,15 @@ const ROOM_MEMBER_REMOVE_FIELDS = [
 ];
 
 export function validateRoomCreatePayload(payload: RoomCreatePayload): void {
-  if (typeof payload !== "object" || payload === null || Array.isArray(payload)) {
-    throw protocolError("invalid_event", "room.create payload must be an object");
+  if (
+    typeof payload !== "object" ||
+    payload === null ||
+    Array.isArray(payload)
+  ) {
+    throw protocolError(
+      "invalid_event",
+      "room.create payload must be an object",
+    );
   }
   for (const key of Object.keys(payload)) {
     if (!ROOM_CREATE_FIELDS.includes(key)) {
@@ -1452,7 +1462,11 @@ export function validateRoomCreateHost(
 export function validateMessageCreatePayload(
   payload: MessageCreatePayload,
 ): void {
-  if (typeof payload !== "object" || payload === null || Array.isArray(payload)) {
+  if (
+    typeof payload !== "object" ||
+    payload === null ||
+    Array.isArray(payload)
+  ) {
     throw protocolError(
       "invalid_event",
       "message.create payload must be an object",
@@ -1544,7 +1558,11 @@ export function validateRoomJoinReviewPayload(
   payload: RoomJoinReviewPayload,
   roomId?: string,
 ): void {
-  if (typeof payload !== "object" || payload === null || Array.isArray(payload)) {
+  if (
+    typeof payload !== "object" ||
+    payload === null ||
+    Array.isArray(payload)
+  ) {
     throw protocolError(
       "invalid_event",
       "room.join.review payload must be an object",
@@ -1627,7 +1645,10 @@ function validateRoomTags(tags: string[] | undefined): void {
   const seen = new Set<string>();
   for (const tag of tags) {
     if (typeof tag !== "string" || isBlank(tag)) {
-      throw protocolError("invalid_event", "room tags must be non-empty strings");
+      throw protocolError(
+        "invalid_event",
+        "room tags must be non-empty strings",
+      );
     }
     if (seen.has(tag)) {
       throw protocolError("invalid_event", "room tags must be unique");
@@ -1643,7 +1664,11 @@ function validateRoomTags(tags: string[] | undefined): void {
 export function validateRoomMemberRemovePayload(
   payload: RoomMemberRemovePayload,
 ): void {
-  if (typeof payload !== "object" || payload === null || Array.isArray(payload)) {
+  if (
+    typeof payload !== "object" ||
+    payload === null ||
+    Array.isArray(payload)
+  ) {
     throw protocolError(
       "invalid_event",
       "room.member.remove payload must be an object",
@@ -1841,23 +1866,14 @@ export function validateEventAgainstRegistry(
   registry.validatePayload(type, payload);
 }
 
-const SCHEMA_VALIDATOR_OBJECT_CACHE = new WeakMap<
-  Record<string, unknown>,
-  Validator
->();
 const SCHEMA_VALIDATOR_KEY_CACHE = new Map<string, Validator>();
 const MAX_CACHED_SCHEMA_VALIDATORS = 512;
 
 function compileSchema(schema: Record<string, unknown>): Validator {
-  const byIdentity = SCHEMA_VALIDATOR_OBJECT_CACHE.get(schema);
-  if (byIdentity) return byIdentity;
   const canonicalKey = canonicalize(schema);
   if (canonicalKey !== undefined) {
     const byKey = SCHEMA_VALIDATOR_KEY_CACHE.get(canonicalKey);
-    if (byKey) {
-      SCHEMA_VALIDATOR_OBJECT_CACHE.set(schema, byKey);
-      return byKey;
-    }
+    if (byKey) return byKey;
   }
   try {
     // Annotation keywords are never asserted (Section 12.3.1).
@@ -1866,7 +1882,6 @@ function compileSchema(schema: Record<string, unknown>): Validator {
       "2020-12",
       false,
     );
-    SCHEMA_VALIDATOR_OBJECT_CACHE.set(schema, compiled);
     if (canonicalKey !== undefined) {
       if (SCHEMA_VALIDATOR_KEY_CACHE.size >= MAX_CACHED_SCHEMA_VALIDATORS) {
         const oldest = SCHEMA_VALIDATOR_KEY_CACHE.keys().next().value;

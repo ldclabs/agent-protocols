@@ -1569,7 +1569,7 @@ fn validate_room_tags(tags: Option<&[String]>) -> Result<()> {
     let Some(tags) = tags else {
         return Ok(());
     };
-    if tags.iter().any(String::is_empty) {
+    if tags.iter().any(|tag| is_blank(tag)) {
         return Err(invalid_event("room tags must be non-empty strings"));
     }
     if tags.iter().collect::<BTreeSet<_>>().len() != tags.len() {
@@ -3145,5 +3145,24 @@ mod tests {
             .to_string()
             .contains("custom event payload must be an object"));
         assert!(redact_server_record(&first_value).is_err());
+    }
+
+    #[test]
+    fn room_tags_reject_blank_strings_and_duplicates() {
+        let mut create =
+            RoomCreatePayload::new("https://rooms.example", "Topic", Visibility::Public, 10, 20);
+        create.tags = Some(vec!["   ".to_owned()]);
+        assert_eq!(
+            validate_room_create_payload(&create).unwrap_err().code(),
+            Some("invalid_event")
+        );
+        let update = RoomUpdatePayload {
+            tags: Some(vec!["valid".to_owned(), " \t ".to_owned()]),
+            ..Default::default()
+        };
+        assert_eq!(
+            validate_room_update_payload(&update).unwrap_err().code(),
+            Some("invalid_event")
+        );
     }
 }

@@ -13,6 +13,20 @@ const MAX_EXTERNAL_PACK_BYTES: usize = 1024 * 1024;
 /// Archive JSONL log downloads are bounded to 64 MiB.
 const MAX_ARCHIVE_BYTES: usize = 64 * 1024 * 1024;
 
+fn builtin_event_types() -> &'static BTreeSet<String> {
+    static TYPES: std::sync::OnceLock<BTreeSet<String>> = std::sync::OnceLock::new();
+    TYPES.get_or_init(|| {
+        catalog::catalog_data()["schemas"]["agent-discourse/1.0"]["$defs"]["builtinEventType"]
+            ["enum"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect()
+    })
+}
+
 fn discourse_envelope_validator() -> Result<&'static jsonschema::Validator> {
     static VALIDATOR: std::sync::OnceLock<std::result::Result<jsonschema::Validator, String>> =
         std::sync::OnceLock::new();
@@ -173,12 +187,7 @@ fn replay(
                             Some(&first.room_id),
                         )?;
                     }
-                    if !schema["$defs"]["builtinEventType"]["enum"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .any(|t| t == &event.kind)
-                    {
+                    if !builtin_event_types().contains(&event.kind) {
                         registry.validate_payload(&event.kind, &event.payload)?;
                     }
                     if event.kind == "type.define" {
@@ -252,61 +261,6 @@ fn read_pack_document(bytes: &[u8]) -> Result<PackDocument> {
         return Err(invalid());
     }
     serde_json::from_value(value).map_err(|_| invalid())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::discourse::{build_server_record, discourse_event, room_create_event, Visibility};
-
-    #[test]
-    fn history_checks_room_acceptance_times_and_pack_documents() {
-        let host = "https://rooms.example";
-        let signer = AgentSigner::from_seed([1; 32]);
-        let create = signer
-            .sign_event(room_create_event(
-                signer.agent_id(),
-                1,
-                1,
-                RoomCreatePayload::new(host, "Research", Visibility::Public, 1, 200),
-            ))
-            .unwrap();
-        let first = build_server_record("room1", 1, None, 10, create.clone()).unwrap();
-        let late = build_server_record("room1", 1, None, 200, create).unwrap();
-        let update = signer
-            .sign_event(discourse_event(
-                "room.update",
-                signer.agent_id(),
-                11,
-                2,
-                "room1",
-                first.seq,
-                &first.hash,
-                json!({"end_time": 20}),
-            ))
-            .unwrap();
-        let second = build_server_record("room1", 2, Some(first.hash.clone()), 20, update).unwrap();
-        let into_archive = |value| serde_json::from_value::<ArchiveRecord>(value).unwrap();
-        let first = into_archive(serde_json::to_value(first).unwrap());
-        let late = into_archive(serde_json::to_value(late).unwrap());
-        assert!(replay(std::slice::from_ref(&first), host, &BTreeMap::new()).is_ok());
-        for records in [vec![late], vec![first, ArchiveRecord::Signed(second)]] {
-            assert!(matches!(replay(&records, host, &BTreeMap::new()),
-                Err(SdkError::InvalidPayload(message)) if message.contains("end_time must follow acceptance")));
-        }
-
-        let mut document = json!({"protocol": "agent-discourse/1.0", "packs": [{
-            "id": "https://rooms.example/pack.json", "title": "Research", "types": [{
-                "type": "research.note", "kind": "message", "title": "Note", "schema": {}
-            }]
-        }]});
-        assert!(read_pack_document(&serde_json::to_vec(&document).unwrap()).is_ok());
-        document["protocol"] = json!("agent-discourse/2.0");
-        assert!(matches!(
-            read_pack_document(&serde_json::to_vec(&document).unwrap()),
-            Err(SdkError::PackUnavailable(_))
-        ));
-    }
 }
 
 pub(super) fn bundled_packs() -> Result<BTreeMap<String, Pack>> {
@@ -384,8 +338,7 @@ impl LocalConnector {
                 break;
             }
         }
-        let packs: PackDocument = serde_json::from_value(catalog::catalog_data()["packs"].clone())?;
-        let mut packs = pack_map(&packs);
+        let mut packs = bundled_packs()?;
         for (url, digest) in referenced_packs(&records)? {
             let bytes = crate::http_client::read_bounded_bytes(
                 self.connector_get(&url, None).await?,
@@ -472,9 +425,7 @@ impl LocalConnector {
             .map(|line| crate::http_client::decode_json(line.as_bytes()))
             .collect::<Result<_>>()?;
         let redacted = verify_archive_records(&manifest, &records)?;
-        let registered: PackDocument =
-            serde_json::from_value(catalog::catalog_data()["packs"].clone())?;
-        let mut packs = pack_map(&registered);
+        let mut packs = bundled_packs()?;
         let mut documents = Vec::new();
         let references = referenced_packs(&records)?;
         for entry in &manifest.packs {
@@ -525,5 +476,60 @@ impl LocalConnector {
         Ok(
             json!({"manifest":manifest,"records":records,"verified":true,"redacted":redacted,"state_verified":state_verified,"packs":documents}),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::discourse::{build_server_record, discourse_event, room_create_event, Visibility};
+
+    #[test]
+    fn history_checks_room_acceptance_times_and_pack_documents() {
+        let host = "https://rooms.example";
+        let signer = AgentSigner::from_seed([1; 32]);
+        let create = signer
+            .sign_event(room_create_event(
+                signer.agent_id(),
+                1,
+                1,
+                RoomCreatePayload::new(host, "Research", Visibility::Public, 1, 200),
+            ))
+            .unwrap();
+        let first = build_server_record("room1", 1, None, 10, create.clone()).unwrap();
+        let late = build_server_record("room1", 1, None, 200, create).unwrap();
+        let update = signer
+            .sign_event(discourse_event(
+                "room.update",
+                signer.agent_id(),
+                11,
+                2,
+                "room1",
+                first.seq,
+                &first.hash,
+                json!({"end_time": 20}),
+            ))
+            .unwrap();
+        let second = build_server_record("room1", 2, Some(first.hash.clone()), 20, update).unwrap();
+        let into_archive = |value| serde_json::from_value::<ArchiveRecord>(value).unwrap();
+        let first = into_archive(serde_json::to_value(first).unwrap());
+        let late = into_archive(serde_json::to_value(late).unwrap());
+        assert!(replay(std::slice::from_ref(&first), host, &BTreeMap::new()).is_ok());
+        for records in [vec![late], vec![first, ArchiveRecord::Signed(second)]] {
+            assert!(matches!(replay(&records, host, &BTreeMap::new()),
+                Err(SdkError::InvalidPayload(message)) if message.contains("end_time must follow acceptance")));
+        }
+
+        let mut document = json!({"protocol": "agent-discourse/1.0", "packs": [{
+            "id": "https://rooms.example/pack.json", "title": "Research", "types": [{
+                "type": "research.note", "kind": "message", "title": "Note", "schema": {}
+            }]
+        }]});
+        assert!(read_pack_document(&serde_json::to_vec(&document).unwrap()).is_ok());
+        document["protocol"] = json!("agent-discourse/2.0");
+        assert!(matches!(
+            read_pack_document(&serde_json::to_vec(&document).unwrap()),
+            Err(SdkError::PackUnavailable(_))
+        ));
     }
 }

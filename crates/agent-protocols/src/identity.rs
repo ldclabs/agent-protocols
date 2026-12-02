@@ -410,6 +410,7 @@ pub fn validate_list_response<T>(response: &ListResponse<T>) -> Result<()> {
 
 /// An accepted envelope with the service's acceptance time (Section 8.3).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct AcceptedRecord<P = Value> {
     pub envelope: Envelope<P>,
     pub accepted_at: i64,
@@ -624,12 +625,12 @@ pub fn verify_ed25519_strict_bytes(
 /// so parse raw request bodies with this before hashing.
 pub fn parse_strict_json(text: &str) -> Result<Value> {
     let mut deserializer = serde_json::Deserializer::from_str(text);
-    let value = StrictJson::deserialize(&mut deserializer)
+    let value = serde::de::DeserializeSeed::deserialize(StrictJsonSeed(0), &mut deserializer)
         .map_err(|err| SdkError::protocol("invalid_event", format!("invalid JSON: {err}")))?;
     deserializer
         .end()
         .map_err(|err| SdkError::protocol("invalid_event", format!("invalid JSON: {err}")))?;
-    Ok(value.0)
+    Ok(value)
 }
 
 /// [`parse_strict_json`] for a signed envelope, checking its outer shape.
@@ -657,20 +658,22 @@ where
         .map_err(|err| SdkError::protocol("invalid_event", format!("invalid envelope: {err}")))
 }
 
-struct StrictJson(Value);
+const MAX_STRICT_JSON_DEPTH: usize = 127;
 
-impl<'de> Deserialize<'de> for StrictJson {
-    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+struct StrictJsonSeed(usize);
+
+impl<'de> serde::de::DeserializeSeed<'de> for StrictJsonSeed {
+    type Value = Value;
+
+    fn deserialize<D>(self, deserializer: D) -> std::result::Result<Self::Value, D::Error>
     where
         D: Deserializer<'de>,
     {
-        deserializer
-            .deserialize_any(StrictJsonVisitor)
-            .map(StrictJson)
+        deserializer.deserialize_any(StrictJsonVisitor(self.0))
     }
 }
 
-struct StrictJsonVisitor;
+struct StrictJsonVisitor(usize);
 
 impl<'de> serde::de::Visitor<'de> for StrictJsonVisitor {
     type Value = Value;
@@ -722,8 +725,11 @@ impl<'de> serde::de::Visitor<'de> for StrictJsonVisitor {
     where
         A: serde::de::SeqAccess<'de>,
     {
+        if self.0 >= MAX_STRICT_JSON_DEPTH {
+            return Err(A::Error::custom("nesting too deep"));
+        }
         let mut values = Vec::new();
-        while let Some(StrictJson(value)) = seq.next_element()? {
+        while let Some(value) = seq.next_element_seed(StrictJsonSeed(self.0 + 1))? {
             values.push(value);
         }
         Ok(Value::Array(values))
@@ -733,12 +739,15 @@ impl<'de> serde::de::Visitor<'de> for StrictJsonVisitor {
     where
         A: serde::de::MapAccess<'de>,
     {
+        if self.0 >= MAX_STRICT_JSON_DEPTH {
+            return Err(A::Error::custom("nesting too deep"));
+        }
         let mut object = serde_json::Map::new();
         while let Some(key) = map.next_key::<String>()? {
             if object.contains_key(&key) {
                 return Err(A::Error::custom(format!("duplicate member name {key:?}")));
             }
-            let StrictJson(value) = map.next_value()?;
+            let value = map.next_value_seed(StrictJsonSeed(self.0 + 1))?;
             object.insert(key, value);
         }
         Ok(Value::Object(object))
@@ -1092,6 +1101,11 @@ fn jwt_segment(part: &str) -> Result<Value> {
 }
 
 pub fn verify_request_jwt(token: &str, context: &RequestAuthContext) -> Result<RequestJwtClaims> {
+    if !(1..=MAX_SAFE_NONCE as i64).contains(&context.max_ttl_secs) {
+        return Err(SdkError::InvalidJwt(
+            "max_ttl_secs must be a positive safe integer".into(),
+        ));
+    }
     if !(0..=MAX_SAFE_NONCE as i64).contains(&context.max_clock_skew_secs) {
         return Err(SdkError::InvalidJwt(
             "max_clock_skew_secs must be a non-negative safe integer".into(),
@@ -1788,7 +1802,9 @@ mod tests {
             Err(SdkError::InvalidJwt(_))
         ));
         assert_eq!(
-            verify_request_jwt("%.e30.AAAA", &context).unwrap_err().code(),
+            verify_request_jwt("%.e30.AAAA", &context)
+                .unwrap_err()
+                .code(),
             Some("invalid_token")
         );
         let invalid_header = format!(
@@ -1798,7 +1814,9 @@ mod tests {
             URL_SAFE_NO_PAD.encode([0_u8; 64])
         );
         assert_eq!(
-            verify_request_jwt(&invalid_header, &context).unwrap_err().code(),
+            verify_request_jwt(&invalid_header, &context)
+                .unwrap_err()
+                .code(),
             Some("invalid_token")
         );
         let header = URL_SAFE_NO_PAD.encode(
@@ -1806,14 +1824,19 @@ mod tests {
         );
         let claims = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&valid_claims).unwrap());
         assert_eq!(
-            verify_request_jwt(&format!("{header}.%.AAAA"), &context).unwrap_err().code(),
+            verify_request_jwt(&format!("{header}.%.AAAA"), &context)
+                .unwrap_err()
+                .code(),
             Some("invalid_token")
         );
         assert_eq!(
-            verify_request_jwt(&format!("{header}.{claims}.%"), &context).unwrap_err().code(),
+            verify_request_jwt(&format!("{header}.{claims}.%"), &context)
+                .unwrap_err()
+                .code(),
             Some("invalid_token")
         );
-        let short_sig_err = verify_request_jwt(&format!("{header}.{claims}.AAAA"), &context).unwrap_err();
+        let short_sig_err =
+            verify_request_jwt(&format!("{header}.{claims}.AAAA"), &context).unwrap_err();
         assert!(matches!(short_sig_err, SdkError::InvalidJwt(_)));
         assert_eq!(short_sig_err.code(), Some("invalid_token"));
         assert!(verify_request_jwt(
@@ -2084,13 +2107,56 @@ mod tests {
             verify_request_jwt(&long_ttl, &strict),
             Err(SdkError::InvalidJwtClaim("ttl"))
         ));
+        assert_eq!(
+            verify_request_jwt(
+                &long_ttl,
+                &RequestAuthContext {
+                    max_ttl_secs: 0,
+                    ..strict
+                },
+            )
+            .unwrap_err()
+            .code(),
+            Some("invalid_token")
+        );
     }
 
     #[test]
     fn parse_strict_json_enforces_128_level_nesting_ceiling() {
         let ok = format!("{}0{}", "[".repeat(127), "]".repeat(127));
         parse_strict_json(&ok).unwrap();
+        let ok_empty = format!("{}{}", "[".repeat(127), "]".repeat(127));
+        parse_strict_json(&ok_empty).unwrap();
         let deep = format!("{}0{}", "[".repeat(128), "]".repeat(128));
-        assert_eq!(parse_strict_json(&deep).unwrap_err().code(), Some("invalid_event"));
+        assert_eq!(
+            parse_strict_json(&deep).unwrap_err().code(),
+            Some("invalid_event")
+        );
+        let deep_empty = format!("{}{}", "[".repeat(128), "]".repeat(128));
+        assert_eq!(
+            parse_strict_json(&deep_empty).unwrap_err().code(),
+            Some("invalid_event")
+        );
+    }
+
+    #[test]
+    fn accepted_record_rejects_unknown_fields() {
+        let signer = AgentSigner::from_seed([9; 32]);
+        let envelope = signer
+            .sign_event(Event::new(
+                "agent-identity/1.0",
+                "test.event",
+                signer.agent_id(),
+                1000,
+                1,
+                json!({}),
+            ))
+            .unwrap();
+        assert!(serde_json::from_value::<AcceptedRecord>(json!({
+            "envelope": envelope,
+            "accepted_at": 1001,
+            "unexpected": true
+        }))
+        .is_err());
     }
 }

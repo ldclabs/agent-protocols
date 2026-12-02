@@ -130,13 +130,33 @@ fn apply_room_update(room: &mut LocalRoomState, payload: &RoomUpdatePayload, acc
     }
 }
 
+/// O(1) lookup by `seq` over the contiguous local record window, falling back
+/// to binary search if a restored snapshot contains gaps.
+pub(crate) fn record_by_seq(room: &LocalRoomState, seq: u64) -> Option<&ArchiveRecord> {
+    let first = room.records.first()?;
+    if seq < first.seq() {
+        return None;
+    }
+    if let Ok(index) = usize::try_from(seq - first.seq()) {
+        if let Some(record) = room.records.get(index) {
+            if record.seq() == seq {
+                return Some(record);
+            }
+        }
+    }
+    room.records
+        .binary_search_by_key(&seq, ArchiveRecord::seq)
+        .ok()
+        .map(|index| &room.records[index])
+}
+
 /// Whether `record` is already in the local chain: a held record with its
 /// hash, or one older than every record the bounded history still holds.
 pub(crate) fn is_duplicate_record(room: &LocalRoomState, record: &ArchiveRecord) -> bool {
     if record.seq() > room.synced_seq {
         return false;
     }
-    match room.records.iter().find(|held| held.seq() == record.seq()) {
+    match record_by_seq(room, record.seq()) {
         Some(held) => held.hash() == record.hash(),
         None => room
             .records
@@ -210,11 +230,7 @@ pub(crate) fn validate_record_base_precondition(
         }
         return Ok(());
     }
-    if let Some(anchor) = room
-        .records
-        .iter()
-        .find(|existing| existing.seq() == base_seq)
-    {
+    if let Some(anchor) = record_by_seq(room, base_seq) {
         if anchor.hash() != base_hash {
             return Err(invalid(
                 "record base_hash does not match the anchored record",
@@ -264,10 +280,19 @@ pub(crate) fn apply_record_projection(
                     TypeDeclaration::Def(_) => true,
                 };
                 if declarations.iter().all(is_available) {
-                    room.room.types = TypeRegistry::from_declarations(&declarations, packs)?
+                    let mut defs: Vec<_> = TypeRegistry::from_declarations(&declarations, packs)?
                         .definitions()
                         .cloned()
                         .collect();
+                    // Preserve any host-supplied later definitions (for example
+                    // from an external pack on an unallowlisted origin) that
+                    // were loaded via GET /rooms/{id} before replaying seq 1.
+                    for existing in &room.room.types {
+                        if !defs.iter().any(|def| def.name == existing.name) {
+                            defs.push(existing.clone());
+                        }
+                    }
+                    room.room.types = defs;
                 } else if room.room.types.is_empty() {
                     let available: Vec<_> = declarations.into_iter().filter(is_available).collect();
                     room.room.types = TypeRegistry::from_declarations(&available, packs)?
@@ -595,10 +620,7 @@ pub(crate) fn present_head(room: &mut LocalRoomState, seq: u64) {
     let hash = if seq == room.head_seq {
         room.head_hash.clone()
     } else {
-        room.records
-            .iter()
-            .find(|record| record.seq() == seq)
-            .map(|record| record.hash().to_owned())
+        record_by_seq(room, seq).map(|record| record.hash().to_owned())
     };
     if let Some(hash) = hash {
         room.presented_seq = Some(seq);
@@ -610,13 +632,17 @@ pub(crate) fn present_head(room: &mut LocalRoomState, seq: u64) {
 /// the presented head forward.
 pub(crate) fn present_through(room: &mut LocalRoomState, seq: u64) {
     let base = room.presented_seq.unwrap_or(0);
-    let found = (base + 1..=seq.min(room.synced_seq)).rev().find_map(|s| {
-        room.records
-            .iter()
-            .find(|record| record.seq() == s)
-            .filter(|record| record_advances_room_head(room, record))
-            .map(|record| (s, record.hash().to_owned()))
-    });
+    let upper = seq.min(room.synced_seq);
+    if upper <= base {
+        return;
+    }
+    let found = room
+        .records
+        .iter()
+        .rev()
+        .take_while(|record| record.seq() > base)
+        .find(|record| record.seq() <= upper && record_advances_room_head(room, record))
+        .map(|record| (record.seq(), record.hash().to_owned()));
     if let Some((seq, hash)) = found {
         room.presented_seq = Some(seq);
         room.presented_hash = Some(hash);
@@ -625,13 +651,11 @@ pub(crate) fn present_through(room: &mut LocalRoomState, seq: u64) {
 
 /// Seq of the latest head-advancing record before `seq`, or 0.
 pub(crate) fn head_before(room: &LocalRoomState, seq: u64, previous_head_seq: u64) -> u64 {
-    (1..seq)
+    room.records
+        .iter()
         .rev()
-        .find(|s| {
-            room.records
-                .iter()
-                .any(|record| record.seq() == *s && record_advances_room_head(room, record))
-        })
+        .find(|record| record.seq() < seq && record_advances_room_head(room, record))
+        .map(ArchiveRecord::seq)
         // A room snapshot may provide a verified head without its older records.
         .unwrap_or(if previous_head_seq < seq {
             previous_head_seq

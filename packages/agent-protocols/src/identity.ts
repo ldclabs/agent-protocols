@@ -1079,7 +1079,11 @@ export function verifyRequestJwt(
   if (header.typ !== "JWT") {
     throw protocolError("invalid_token", "typ must be JWT");
   }
-  if (header.kid !== claims.iss || claims.iss !== claims.sub) {
+  if (
+    typeof header.kid !== "string" ||
+    header.kid !== claims.iss ||
+    claims.iss !== claims.sub
+  ) {
     throw protocolError(
       "invalid_token",
       "kid, iss, and sub must identify the same Agent ID",

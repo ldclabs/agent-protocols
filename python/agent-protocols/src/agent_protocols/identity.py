@@ -646,7 +646,11 @@ def verify_request_jwt(
         raise AgentProtocolError("invalid_token", "alg must be EdDSA")
     if header.get("typ") != "JWT":
         raise AgentProtocolError("invalid_token", "typ must be JWT")
-    if header.get("kid") != claims.get("iss") or claims.get("iss") != claims.get("sub"):
+    if (
+        not isinstance(header.get("kid"), str)
+        or header.get("kid") != claims.get("iss")
+        or claims.get("iss") != claims.get("sub")
+    ):
         raise AgentProtocolError("invalid_token", "kid, iss, and sub must identify the same Agent ID")
 
     try:

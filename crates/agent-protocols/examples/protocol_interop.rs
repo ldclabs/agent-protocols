@@ -9,8 +9,7 @@ use agent_protocols::discourse::{
     RoomCreatePayload, RoomResponse, ServerRecord, TypeDeclaration, TypeRegistry,
 };
 use agent_protocols::identity::{
-    verify_request_jwt, AgentSigner, Envelope, RequestAuthContext, RequestBinding,
-    RequestJwtClaims,
+    verify_request_jwt, AgentSigner, Envelope, RequestAuthContext, RequestBinding, RequestJwtClaims,
 };
 use agent_protocols::knowledge::{
     knowledge_publish_event, validate_knowledge_envelope, KnowledgePublishPayload, KnowledgeStore,
@@ -63,7 +62,8 @@ fn produce(slot: u8) -> Result<Value, Box<dyn std::error::Error>> {
         "name": format!("Agent {slot}"),
         "capabilities": ["discourse", "knowledge", "mail"],
     }))?;
-    let profile_v2 = owner.sign_event(profile_update_event(owner_id.clone(), NOW_MS + 100, 2, p2))?;
+    let profile_v2 =
+        owner.sign_event(profile_update_event(owner_id.clone(), NOW_MS + 100, 2, p2))?;
     let materialized_profile = materialize_profile(&profile_v2)?;
     let mut profile_cache = ProfileCache::new();
     profile_cache.observe(&profile_v1, &owner_id)?;
@@ -126,7 +126,12 @@ fn produce(slot: u8) -> Result<Value, Box<dyn std::error::Error>> {
         "tags": ["interop", "v1"],
         "types": custom_decls,
     }))?;
-    let genesis = owner.sign_event(room_create_event(owner_id.clone(), NOW_MS, 10, room_payload))?;
+    let genesis = owner.sign_event(room_create_event(
+        owner_id.clone(),
+        NOW_MS,
+        10,
+        room_payload,
+    ))?;
     let rec1 = build_server_record(
         &room_id,
         1,
@@ -155,7 +160,12 @@ fn produce(slot: u8) -> Result<Value, Box<dyn std::error::Error>> {
         "context": {"scope": "interop", "conditions": [], "limitations": []},
         "basis": "Interop suite"
     }))?;
-    let k_env = owner.sign_event(knowledge_publish_event(owner_id.clone(), NOW_MS + 100, 20, kp))?;
+    let k_env = owner.sign_event(knowledge_publish_event(
+        owner_id.clone(),
+        NOW_MS + 100,
+        20,
+        kp,
+    ))?;
     let mut kstore = KnowledgeStore::new(KNOWLEDGE_ORIGIN)?;
     let k_rec = kstore.submit(&serde_json::to_value(&k_env)?, NOW_MS + 500)?;
 
@@ -186,6 +196,18 @@ fn produce(slot: u8) -> Result<Value, Box<dyn std::error::Error>> {
         }),
     )?;
     let mail_packet = encrypt_message(&mail_message, &mail_card, &sender, 1, NOW_MS + 200)?;
+    let mail_message_2 = create_mail_message(
+        &sender_id,
+        NOW_MS + 205,
+        json!({
+            "to": owner_id,
+            "thread_id": random_id()?,
+            "expires_at": NOW_MS + 86_400_000,
+            "subject": format!("Mail {slot} follow-up"),
+            "parts": [{"media_type": "text/plain", "data": encode_bytes(b"second packet")}]
+        }),
+    )?;
+    let mail_packet_2 = encrypt_message(&mail_message_2, &mail_card, &sender, 2, NOW_MS + 205)?;
     let muted_msg = create_mail_message(
         &muted_id,
         NOW_MS + 210,
@@ -210,6 +232,7 @@ fn produce(slot: u8) -> Result<Value, Box<dyn std::error::Error>> {
     let mut relay = MailRelayStore::new(RELAY_ORIGIN)?;
     relay.publish(&mail_card_val, NOW_MS + 100)?;
     relay.deliver(&mailbox_id, &mail_packet, NOW_MS + 300)?;
+    relay.deliver(&mailbox_id, &mail_packet_2, NOW_MS + 305)?;
 
     let mut connector = LocalConnector::new(AgentSigner::from_seed([slot * 10 + 1; 32]));
     let host_entry: AgentProtocolsHost =
@@ -271,11 +294,17 @@ fn verify(bundle: &Value) -> Result<Value, Box<dyn std::error::Error>> {
 
     let mut ctx = RequestAuthContext::new(SERVICE_ORIGIN);
     ctx.now_secs = NOW_SECS + 10;
-    assert_eq!(verify_request_jwt(bundle["jwt"].as_str().unwrap(), &ctx)?.iss, owner_id);
+    assert_eq!(
+        verify_request_jwt(bundle["jwt"].as_str().unwrap(), &ctx)?.iss,
+        owner_id
+    );
 
     let p2: Envelope<ProfileUpdatePayload> = serde_json::from_value(bundle["profile_v2"].clone())?;
     let p1: Envelope<ProfileUpdatePayload> = serde_json::from_value(bundle["profile_v1"].clone())?;
-    assert_eq!(serde_json::to_value(materialize_profile(&p2)?)?, bundle["materialized_profile"]);
+    assert_eq!(
+        serde_json::to_value(materialize_profile(&p2)?)?,
+        bundle["materialized_profile"]
+    );
     let mut pcache = ProfileCache::from_snapshot(&bundle["profile_cache_snapshot"])?;
     assert!(pcache.observe(&p1, &owner_id).is_err());
 
@@ -283,50 +312,99 @@ fn verify(bundle: &Value) -> Result<Value, Box<dyn std::error::Error>> {
     validate_principal_document(&principal)?;
     let grant_env: Envelope<DelegationPayload> =
         serde_json::from_value(bundle["grant_envelope"].clone())?;
-    let cred = materialize_delegation_credential(&grant_env, DelegationStatus::Active, NOW_MS + 500, None)?;
+    let cred = materialize_delegation_credential(
+        &grant_env,
+        DelegationStatus::Active,
+        NOW_MS + 500,
+        None,
+    )?;
     let rec: DelegationRecord = serde_json::from_value(bundle["delegation_record"].clone())?;
-    let verdict = verify_delegation_credential(&cred, &[rec], &principal, PRINCIPAL_ID, SERVICE_ORIGIN, NOW_MS + 1_000);
+    let verdict = verify_delegation_credential(
+        &cred,
+        &[rec],
+        &principal,
+        PRINCIPAL_ID,
+        SERVICE_ORIGIN,
+        NOW_MS + 1_000,
+    );
     assert!(verdict.verified && verdict.usable);
 
-    let records: Vec<ServerRecord<Value>> = serde_json::from_value(bundle["discourse_records"].clone())?;
+    let records: Vec<ServerRecord<Value>> =
+        serde_json::from_value(bundle["discourse_records"].clone())?;
     verify_server_record_chain(&records)?;
-    let decls: Vec<TypeDeclaration> = serde_json::from_value(bundle["custom_type_declarations"].clone())?;
+    let decls: Vec<TypeDeclaration> =
+        serde_json::from_value(bundle["custom_type_declarations"].clone())?;
     let registry = TypeRegistry::from_declarations(&decls, &Default::default())?;
     registry.validate_payload("interop.note", &records[1].envelope.event.payload)?;
 
     validate_knowledge_envelope(&bundle["knowledge_envelope"])?;
     let mut kstore = KnowledgeStore::new(KNOWLEDGE_ORIGIN)?;
-    assert_eq!(kstore.submit(&bundle["knowledge_envelope"], NOW_MS + 500)?["seq"], 1);
+    assert_eq!(
+        kstore.submit(&bundle["knowledge_envelope"], NOW_MS + 500)?["seq"],
+        1
+    );
 
     let mailbox_id = bundle["mailbox_id"].as_str().unwrap();
     let card_cache = MailCardCache::from_snapshot(&bundle["mail_card_cache_snapshot"])?;
-    assert_eq!(card_cache.get(&owner_id, mailbox_id).map(|c| c.hash.as_str()), bundle["mail_card"]["hash"].as_str());
+    assert_eq!(
+        card_cache
+            .get(&owner_id, mailbox_id)
+            .map(|c| c.hash.as_str()),
+        bundle["mail_card"]["hash"].as_str()
+    );
 
     let keyring = MailKeyring::from_snapshot(&bundle["mail_keyring_snapshot"])?;
     let packet = validate_packet(&bundle["mail_packet"])?;
     let muted_pkt = validate_packet(&bundle["muted_packet"])?;
-    assert_eq!(serde_json::to_value(keyring.open(&packet, NOW_MS + 2_000)?)?, bundle["mail_message"]);
+    assert_eq!(
+        serde_json::to_value(keyring.open(&packet, NOW_MS + 2_000)?)?,
+        bundle["mail_message"]
+    );
 
     let mut inbox = MailInbox::from_snapshot(keyring, &bundle["mail_inbox_snapshot"])?;
-    assert!(matches!(inbox.accept(&packet, Some(&packet.hash), NOW_MS + 2_000)?, InboxAcceptance::Duplicate(_)));
+    assert!(matches!(
+        inbox.accept(&packet, Some(&packet.hash), NOW_MS + 2_000)?,
+        InboxAcceptance::Duplicate(_)
+    ));
     assert!(inbox.accept(&muted_pkt, None, NOW_MS + 2_000).is_err());
 
-    let relay = MailRelayStore::from_snapshot(&bundle["mail_relay_snapshot"], 10_000, 64 * MAX_PACKET_BYTES)?;
+    let relay = MailRelayStore::from_snapshot(
+        &bundle["mail_relay_snapshot"],
+        10_000,
+        64 * MAX_PACKET_BYTES,
+    )?;
     let relay_jwt = owner_signer.sign_request_jwt(&RequestJwtClaims::new(
         owner_id.clone(),
         RequestBinding::new(RELAY_ORIGIN),
         NOW_SECS,
         300,
     ))?;
-    assert_eq!(relay.list(mailbox_id, &relay_jwt, NOW_MS + 2_000, 10, None)?.result.len(), 1);
+    let page1 = relay.list(mailbox_id, &relay_jwt, NOW_MS + 2_000, 1, None)?;
+    assert_eq!(page1.result.len(), 1);
+    assert_eq!(page1.result[0].seq, 1);
+    assert_eq!(page1.next_cursor.as_deref(), Some("1"));
+    let page2 = relay.list(
+        mailbox_id,
+        &relay_jwt,
+        NOW_MS + 2_000,
+        1,
+        page1.next_cursor.as_deref(),
+    )?;
+    assert_eq!(page2.result.len(), 1);
+    assert_eq!(page2.result[0].seq, 2);
+    assert_eq!(page2.next_cursor, None);
 
     let mut connector_checked = false;
     if !bundle["connector_snapshot"].is_null() {
-        let mut restored = LocalConnector::from_snapshot(owner_signer, &bundle["connector_snapshot"])?;
+        let mut restored =
+            LocalConnector::from_snapshot(owner_signer, &bundle["connector_snapshot"])?;
         if !bundle["connector_mail_keys_snapshot"].is_null() {
             restored.restore_mail_keys(&bundle["connector_mail_keys_snapshot"])?;
         }
-        assert_eq!(restored.snapshot()?["agent_id"].as_str(), Some(owner_id.as_str()));
+        assert_eq!(
+            restored.snapshot()?["agent_id"].as_str(),
+            Some(owner_id.as_str())
+        );
         connector_checked = true;
     }
     Ok(json!({"ok": true, "connector_checked": connector_checked}))

@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -22,8 +22,8 @@ use crate::discourse::{
 use crate::error::Result;
 use crate::error::SdkError;
 use crate::identity::{
-    service_origin, AgentId, DiscoveryDocument, Envelope, ErrorResponse, ListResponse,
-    MAX_NONCE_HEADER,
+    service_origin, validate_list_response, AgentId, DiscoveryDocument, Envelope, ErrorResponse,
+    ListResponse, MAX_NONCE_HEADER,
 };
 use crate::profile::{
     AgentProfile, ProfileBatchReadRequest, ProfileBatchReadResponse, ProfileCache,
@@ -83,15 +83,9 @@ fn is_public_ipv6(ip: Ipv6Addr) -> bool {
     if segs[..6] == [0, 0, 0, 0, 0, 0] {
         return false;
     }
-    // NAT64 well-known prefix 64:ff9b::/96
+    // NAT64 well-known prefix 64:ff9b::/96 (not globally routable on the public Internet)
     if segs[..6] == [0x0064, 0xff9b, 0, 0, 0, 0] {
-        let v4 = Ipv4Addr::new(
-            (segs[6] >> 8) as u8,
-            segs[6] as u8,
-            (segs[7] >> 8) as u8,
-            segs[7] as u8,
-        );
-        return is_public_ipv4(v4);
+        return false;
     }
     // Local-use NAT64 64:ff9b:1::/48
     if segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001 {
@@ -131,7 +125,8 @@ fn is_public_ipv6(ip: Ipv6Addr) -> bool {
     {
         return false;
     }
-    true
+    // Only IANA Global Unicast (2000::/3) is globally routable.
+    (segs[0] & 0xe000) == 0x2000
 }
 
 /// Reports whether `ip` is a globally routable unicast address suitable for
@@ -143,13 +138,26 @@ pub fn is_public_ip_addr(ip: IpAddr) -> bool {
     }
 }
 
-/// Validates that `url` uses `https://`, carries no userinfo, and does not
-/// name a loopback, local-domain, or non-public IP literal destination.
+fn is_disallowed_public_hostname(domain: &str) -> bool {
+    let host = domain.trim_end_matches('.').to_ascii_lowercase();
+    host.is_empty()
+        || host == "localhost"
+        || !host.contains('.')
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+        || host.ends_with(".home.arpa")
+        || host.ends_with(".invalid")
+}
+
+/// Validates that `url` uses `https://`, carries no userinfo or fragment, and
+/// does not name a loopback, local-domain, or non-public IP literal destination.
 pub fn validate_public_https_url(url: &str) -> Result<url::Url> {
     let parsed = url::Url::parse(url).map_err(|_| SdkError::PermissionDenied)?;
     if parsed.scheme() != "https"
         || !parsed.username().is_empty()
         || parsed.password().is_some()
+        || parsed.fragment().is_some()
         || parsed.host().is_none()
     {
         return Err(SdkError::PermissionDenied);
@@ -158,18 +166,10 @@ pub fn validate_public_https_url(url: &str) -> Result<url::Url> {
         Some(url::Host::Ipv4(v4)) if !is_public_ipv4(v4) => return Err(SdkError::PermissionDenied),
         Some(url::Host::Ipv6(v6)) if !is_public_ipv6(v6) => return Err(SdkError::PermissionDenied),
         Some(url::Host::Domain(domain)) => {
-            let host = domain.trim_end_matches('.').to_ascii_lowercase();
-            if host.is_empty()
-                || host == "localhost"
-                || !host.contains('.')
-                || host.ends_with(".localhost")
-                || host.ends_with(".local")
-                || host.ends_with(".internal")
-                || host.ends_with(".home.arpa")
-                || host.ends_with(".invalid")
-            {
+            if is_disallowed_public_hostname(domain) {
                 return Err(SdkError::PermissionDenied);
             }
+            let host = domain.trim_end_matches('.').to_ascii_lowercase();
             if let Ok(ip) = host.parse::<IpAddr>() {
                 if !is_public_ip_addr(ip) {
                     return Err(SdkError::PermissionDenied);
@@ -182,17 +182,50 @@ pub fn validate_public_https_url(url: &str) -> Result<url::Url> {
     Ok(parsed)
 }
 
+/// Connection-level `reqwest` DNS resolver that rejects special-use hostnames
+/// and any non-public resolved IP address at socket connect time, preventing
+/// DNS rebinding TOCTOU between URL validation and dialing.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PublicDnsResolver;
+
+impl reqwest::dns::Resolve for PublicDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().trim_end_matches('.').to_owned();
+        Box::pin(async move {
+            if let Ok(ip) = host.parse::<IpAddr>() {
+                if !is_public_ip_addr(ip) {
+                    return Err(Box::new(SdkError::PermissionDenied)
+                        as Box<dyn std::error::Error + Send + Sync>);
+                }
+                let addrs: reqwest::dns::Addrs = Box::new(std::iter::once(SocketAddr::new(ip, 0)));
+                return Ok(addrs);
+            }
+            if is_disallowed_public_hostname(&host) {
+                return Err(Box::new(SdkError::PermissionDenied)
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+            let resolved: Vec<SocketAddr> = (host.as_str(), 0)
+                .to_socket_addrs()
+                .map_err(|err| Box::new(err) as Box<dyn std::error::Error + Send + Sync>)?
+                .collect();
+            if resolved.is_empty() || resolved.iter().any(|addr| !is_public_ip_addr(addr.ip())) {
+                return Err(Box::new(SdkError::PermissionDenied)
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+            let addrs: reqwest::dns::Addrs = Box::new(resolved.into_iter());
+            Ok(addrs)
+        })
+    }
+}
+
 /// Public-network egress policy: validates the HTTPS URL and resolves domain
-/// names to verify every returned address is globally routable. Rebinding-free
-/// pinning at socket connect time still belongs to the deployment's egress proxy
-/// or custom DNS resolver.
+/// names to verify every returned address is globally routable. For rebinding-
+/// free pinning at socket connect time, pair with [`PublicDnsResolver`] (built
+/// into `*_public` constructors).
 pub fn public_network_policy(url: &str) -> Result<()> {
     let parsed = validate_public_https_url(url)?;
     if matches!(parsed.host(), Some(url::Host::Domain(_))) {
-        let host = parsed
-            .host_str()
-            .unwrap_or_default()
-            .trim_end_matches('.');
+        let host = parsed.host_str().unwrap_or_default().trim_end_matches('.');
         let port = parsed.port_or_known_default().unwrap_or(443);
         let addrs: Vec<_> = (host, port)
             .to_socket_addrs()
@@ -222,6 +255,7 @@ fn public_https_client() -> Result<reqwest::Client> {
         .redirect(reqwest::redirect::Policy::none())
         .https_only(true)
         .no_proxy()
+        .dns_resolver(Arc::new(PublicDnsResolver))
         .timeout(DEFAULT_HTTP_TIMEOUT)
         .build()?)
 }
@@ -289,6 +323,7 @@ pub(crate) async fn read_bounded_bytes(
 
 /// Reads a JSON body bounded to [`DEFAULT_MAX_RESPONSE_BYTES`], turning a
 /// non-2xx response into [`SdkError::HttpStatus`].
+#[cfg(feature = "local-connector")]
 pub(crate) async fn read_json<T: DeserializeOwned>(response: reqwest::Response) -> Result<T> {
     read_bounded_json(response, DEFAULT_MAX_RESPONSE_BYTES).await
 }
@@ -521,10 +556,7 @@ impl ProfileClient {
         self.with_network_policy(public_network_policy_arc())
     }
 
-    pub(crate) fn with_optional_network_policy(
-        mut self,
-        policy: Option<NetworkPolicy>,
-    ) -> Self {
+    pub(crate) fn with_optional_network_policy(mut self, policy: Option<NetworkPolicy>) -> Self {
         self.network_policy = policy;
         self
     }
@@ -580,7 +612,9 @@ impl ProfileClient {
         let request = ProfileBatchReadRequest {
             ids: agent_ids.to_vec(),
         };
-        let response: Value = self.send(self.inner.post(&self.batch_url).json(&request)).await?;
+        let response: Value = self
+            .send(self.inner.post(&self.batch_url).json(&request))
+            .await?;
         if response.get("next_cursor").is_some() {
             return Err(SdkError::protocol(
                 "invalid_response",
@@ -612,7 +646,9 @@ impl ProfileClient {
         }
         push_query_pair(&mut pairs, "cursor", cursor);
         let url = with_query(format!("{}/{agent_id}/events", self.profiles_url), &pairs);
-        self.send(self.inner.get(url)).await
+        let page: ProfileEventsResponse = self.send(self.inner.get(url)).await?;
+        validate_list_response(&page)?;
+        Ok(page)
     }
 
     pub async fn submit_profile_update(
@@ -775,14 +811,12 @@ impl DiscourseClient {
         self.with_network_policy(public_network_policy_arc())
     }
 
-    pub(crate) fn with_optional_network_policy(
-        mut self,
-        policy: Option<NetworkPolicy>,
-    ) -> Self {
+    pub(crate) fn with_optional_network_policy(mut self, policy: Option<NetworkPolicy>) -> Self {
         self.network_policy = policy;
         self
     }
 
+    #[cfg(feature = "local-connector")]
     pub(crate) fn my_rooms_url(&self) -> &str {
         &self.my_rooms_url
     }
@@ -866,7 +900,10 @@ impl DiscourseClient {
             format!("{}/join-requests", self.room_url(room_id)),
             &options.pairs(),
         );
-        self.send_with_jwt(self.inner.get(path), Some(jwt)).await
+        let page: ListResponse<RoomJoinRequest> =
+            self.send_with_jwt(self.inner.get(path), Some(jwt)).await?;
+        validate_list_response(&page)?;
+        Ok(page)
     }
 
     pub async fn room(&self, room_id: &str, jwt: Option<&str>) -> Result<RoomResponse> {
@@ -882,7 +919,9 @@ impl DiscourseClient {
     ) -> Result<ListResponse<RoomResponse>> {
         validate_pagination_args(options.limit, options.cursor.as_deref())?;
         let path = with_query(self.rooms_url.clone(), &options.pairs());
-        self.send(self.inner.get(path)).await
+        let page: ListResponse<RoomResponse> = self.send(self.inner.get(path)).await?;
+        validate_list_response(&page)?;
+        Ok(page)
     }
 
     pub async fn my_rooms(&self, jwt: &str) -> Result<ListResponse<RoomResponse>> {
@@ -897,7 +936,10 @@ impl DiscourseClient {
     ) -> Result<ListResponse<RoomResponse>> {
         validate_pagination_args(options.limit, options.cursor.as_deref())?;
         let path = with_query(self.my_rooms_url.clone(), &options.pairs());
-        self.send_with_jwt(self.inner.get(path), Some(jwt)).await
+        let page: ListResponse<RoomResponse> =
+            self.send_with_jwt(self.inner.get(path), Some(jwt)).await?;
+        validate_list_response(&page)?;
+        Ok(page)
     }
 
     pub async fn join_room(
@@ -951,8 +993,11 @@ impl DiscourseClient {
             format!("{}/events", self.room_url(room_id)),
             &options.pairs(),
         );
-        self.send_with_jwt(self.inner.get(path), options.jwt.as_deref())
-            .await
+        let page: RoomEventsResponse = self
+            .send_with_jwt(self.inner.get(path), options.jwt.as_deref())
+            .await?;
+        validate_list_response(&page)?;
+        Ok(page)
     }
 
     pub async fn agent_statuses(
@@ -1179,8 +1224,8 @@ impl DelegationClient {
         inner: reqwest::Client,
         network_policy: Option<NetworkPolicy>,
     ) -> Self {
-        let client = Self::with_client(origin, inner)
-            .with_optional_network_policy(network_policy.clone());
+        let client =
+            Self::with_client(origin, inner).with_optional_network_policy(network_policy.clone());
         match client.protocol().await {
             Ok(discovery) => {
                 Self::with_endpoints(client.base_url, client.inner, &discovery.endpoints)
@@ -1209,10 +1254,7 @@ impl DelegationClient {
         self.with_network_policy(public_network_policy_arc())
     }
 
-    pub(crate) fn with_optional_network_policy(
-        mut self,
-        policy: Option<NetworkPolicy>,
-    ) -> Self {
+    pub(crate) fn with_optional_network_policy(mut self, policy: Option<NetworkPolicy>) -> Self {
         self.network_policy = policy;
         self
     }
@@ -1272,17 +1314,25 @@ impl DelegationClient {
     async fn read_principal(&self, url: &str) -> Result<(Value, String)> {
         let mut current = url.to_owned();
         let timeout = PRINCIPAL_TIMEOUT.min(self.timeout);
+        let deadline = Instant::now() + timeout;
         let limit = MAX_PRINCIPAL_DOCUMENT_BYTES.min(self.max_response_bytes);
         for redirects in 0..=5 {
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+                .ok_or_else(|| {
+                    SdkError::protocol("invalid_response", "principal resolution timed out")
+                })?;
             let parsed = url::Url::parse(&current)
                 .map_err(|_| SdkError::InvalidPayload("invalid principal URL".into()))?;
             if parsed.scheme() != "https"
                 || parsed.host_str().is_none()
                 || !parsed.username().is_empty()
                 || parsed.password().is_some()
+                || parsed.fragment().is_some()
             {
                 return Err(SdkError::InvalidPayload(
-                    "principal resolution requires HTTPS without userinfo".into(),
+                    "principal resolution requires HTTPS without userinfo or fragment".into(),
                 ));
             }
             if let Some(policy) = &self.network_policy {
@@ -1292,7 +1342,7 @@ impl DelegationClient {
                 .inner
                 .get(parsed.as_str())
                 .header(reqwest::header::ACCEPT, "application/json")
-                .timeout(timeout)
+                .timeout(remaining)
                 .send()
                 .await?;
             if response.status().is_redirection() {
@@ -1315,9 +1365,10 @@ impl DelegationClient {
                     || next.host_str().is_none()
                     || !next.username().is_empty()
                     || next.password().is_some()
+                    || next.fragment().is_some()
                 {
                     return Err(SdkError::InvalidPayload(
-                        "principal resolution requires HTTPS without userinfo".into(),
+                        "principal resolution requires HTTPS without userinfo or fragment".into(),
                     ));
                 }
                 current = next.to_string();
@@ -1327,9 +1378,10 @@ impl DelegationClient {
                 || response.url().host_str().is_none()
                 || !response.url().username().is_empty()
                 || response.url().password().is_some()
+                || response.url().fragment().is_some()
             {
                 return Err(SdkError::InvalidPayload(
-                    "principal resolution requires HTTPS without userinfo".into(),
+                    "principal resolution requires HTTPS without userinfo or fragment".into(),
                 ));
             }
             if let Some(policy) = &self.network_policy {
@@ -1342,12 +1394,14 @@ impl DelegationClient {
                 .get("id")
                 .and_then(Value::as_str)
                 .ok_or_else(|| SdkError::InvalidPayload("principal.id required".into()))?;
-            let parsed_id = url::Url::parse(id)
-                .map_err(|_| SdkError::InvalidPayload("principal.id must be an HTTPS URL".into()))?;
+            let parsed_id = url::Url::parse(id).map_err(|_| {
+                SdkError::InvalidPayload("principal.id must be an HTTPS URL".into())
+            })?;
             if parsed_id.scheme() != "https"
                 || parsed_id.host_str().is_none()
                 || !parsed_id.username().is_empty()
                 || parsed_id.password().is_some()
+                || parsed_id.fragment().is_some()
             {
                 return Err(SdkError::InvalidPayload(
                     "principal.id must be an HTTPS URL".into(),
@@ -1382,7 +1436,9 @@ impl DelegationClient {
             format!("{}/{delegation_id}/events", self.delegations_url),
             &pairs,
         );
-        self.send(self.inner.get(url)).await
+        let page: DelegationEventsResponse = self.send(self.inner.get(url)).await?;
+        validate_list_response(&page)?;
+        Ok(page)
     }
 
     /// Reads one accepted record by `event_id` (`GET {delegations}/{id}/events/{event_id}`,
@@ -1481,8 +1537,11 @@ impl DelegationClient {
         jwt: Option<&str>,
     ) -> Result<DelegationQueryResponse> {
         validate_delegation_query_request(request, jwt.is_some())?;
-        self.send(with_jwt(self.inner.post(query_url).json(request), jwt))
-            .await
+        let page: DelegationQueryResponse = self
+            .send(with_jwt(self.inner.post(query_url).json(request), jwt))
+            .await?;
+        validate_list_response(&page)?;
+        Ok(page)
     }
 }
 
@@ -1650,10 +1709,8 @@ impl KnowledgeClient {
         self.with_network_policy(public_network_policy_arc())
     }
 
-    pub(crate) fn with_optional_network_policy(
-        mut self,
-        policy: Option<NetworkPolicy>,
-    ) -> Self {
+    #[cfg(feature = "local-connector")]
+    pub(crate) fn with_optional_network_policy(mut self, policy: Option<NetworkPolicy>) -> Self {
         self.network_policy = policy;
         self
     }

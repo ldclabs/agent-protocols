@@ -416,9 +416,19 @@ class MailRelayStore:
         _snapshot_version(state)
         obj = cls(state['origin'], **options)
         for saved in state['mailboxes']:
-            box = _Mailbox(copy.deepcopy(saved['current']), saved['last_seq'])
+            last_seq = saved['last_seq']
+            _require(type(last_seq) is int and 0 <= last_seq <= MAX_SAFE_NONCE,
+                     'invalid_request', 'invalid snapshot last_seq')
+            box = _Mailbox(copy.deepcopy(saved['current']), last_seq)
             box.blocked_senders = set(saved['blocked_senders'])
+            prev_seq = 0
             for record in sorted(saved['packets'], key=lambda r: r['seq']):
+                seq = record['seq']
+                _require(type(seq) is int and prev_seq < seq <= box.last_seq,
+                         'invalid_request', 'snapshot packet seq must be strictly increasing within last_seq')
+                _require(record['packet_id'] not in box.packets,
+                         'invalid_request', 'duplicate snapshot packet_id')
+                prev_seq = seq
                 size = len(_jcs(record['packet']))
                 box.packets[record['packet_id']] = (copy.deepcopy(record), size)
                 box.bytes += size

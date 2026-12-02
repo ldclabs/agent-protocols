@@ -30,6 +30,7 @@ import {
   parseStrictJson,
   serviceOrigin,
   validateAgentId,
+  validateListResponse,
   validateOrigin,
   verifyRequestJwt,
 } from "./identity.js";
@@ -136,7 +137,9 @@ function resolveHttpOptions(
   };
 }
 
-function parseIpv4Octets(host: string): [number, number, number, number] | undefined {
+function parseIpv4Octets(
+  host: string,
+): [number, number, number, number] | undefined {
   const parts = host.split(".");
   if (parts.length !== 4) return undefined;
   const octets: number[] = [];
@@ -218,9 +221,7 @@ function isPublicIpv6Groups(g: Uint16Array): boolean {
   if (zeroPrefix(5) && g[5] === 0xffff) {
     return isPublicIpv4Octets(g[6] >> 8, g[6] & 0xff, g[7] >> 8, g[7] & 0xff);
   }
-  if (zeroPrefix(4) && g[4] === 0xffff && g[5] === 0) {
-    return isPublicIpv4Octets(g[6] >> 8, g[6] & 0xff, g[7] >> 8, g[7] & 0xff);
-  }
+  if (zeroPrefix(4) && g[4] === 0xffff && g[5] === 0) return false; // ::ffff:0:0:0/96 SIIT (RFC 6890 non-global)
   if (zeroPrefix(6)) return false; // ::/96 deprecated IPv4-compatible
   if (g[0] === 0x0064 && g[1] === 0xff9b && zeroPrefix(2) === false) {
     if (g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0) return false; // 64:ff9b::/96
@@ -233,6 +234,7 @@ function isPublicIpv6Groups(g: Uint16Array): boolean {
   if (g[0] === 0x2002) {
     return isPublicIpv4Octets(g[1] >> 8, g[1] & 0xff, g[2] >> 8, g[2] & 0xff);
   }
+  if (g[0] === 0x3fff && (g[1] & 0xf000) === 0) return false; // 3fff::/20 documentation (RFC 9637)
   if ((g[0] & 0xfe00) === 0xfc00) return false; // fc00::/7
   if ((g[0] & 0xffc0) === 0xfe80) return false; // fe80::/10
   if ((g[0] & 0xff00) === 0xff00) return false; // ff00::/8
@@ -591,9 +593,11 @@ export class ProfileClient {
   ): Promise<ProfileEventsResponse> {
     validateAgentId(agentId);
     validatePaginationInput(limit, cursor);
-    return this.getJson(
+    const page = await this.getJson<ProfileEventsResponse>(
       addQuery(`${this.profilesUrl}/${agentId}/events`, { limit, cursor }),
     );
+    validateListResponse(page);
+    return page;
   }
 
   async submitProfileUpdate(
@@ -693,7 +697,7 @@ export class DiscourseClient {
     options: PublicRoomsOptions = {},
   ): Promise<ListResponse<RoomResponse>> {
     validatePaginationInput(options.limit, options.cursor);
-    return this.getJson(
+    const page = await this.getJson<ListResponse<RoomResponse>>(
       addQuery(this.roomsUrl, {
         status: options.status,
         tag: options.tag,
@@ -706,6 +710,8 @@ export class DiscourseClient {
         cursor: options.cursor,
       }),
     );
+    validateListResponse(page);
+    return page;
   }
 
   async myRooms(
@@ -713,7 +719,7 @@ export class DiscourseClient {
     options: MyRoomsOptions = {},
   ): Promise<ListResponse<RoomResponse>> {
     validatePaginationInput(options.limit, options.cursor);
-    return this.getJson(
+    const page = await this.getJson<ListResponse<RoomResponse>>(
       addQuery(this.myRoomsUrl, {
         status: options.status,
         membership: options.membership,
@@ -722,6 +728,8 @@ export class DiscourseClient {
       }),
       jwt,
     );
+    validateListResponse(page);
+    return page;
   }
 
   /** Submits a signed `room.join.request`; the signature authenticates the applicant. */
@@ -749,7 +757,7 @@ export class DiscourseClient {
     options: JoinRequestsOptions = {},
   ): Promise<ListResponse<RoomJoinRequest>> {
     validatePaginationInput(options.limit, options.cursor);
-    return this.getJson(
+    const page = await this.getJson<ListResponse<RoomJoinRequest>>(
       addQuery(`${this.roomUrl(roomId)}/join-requests`, {
         status: options.status,
         limit: options.limit,
@@ -757,6 +765,8 @@ export class DiscourseClient {
       }),
       jwt,
     );
+    validateListResponse(page);
+    return page;
   }
 
   async joinRoom(
@@ -794,7 +804,7 @@ export class DiscourseClient {
         "afterSeq must be a nonnegative safe integer",
       );
     }
-    return this.getJson(
+    const page = await this.getJson<RoomEventsResponse>(
       addQuery(`${this.roomUrl(roomId)}/events`, {
         after_seq: options.afterSeq,
         limit: options.limit,
@@ -802,6 +812,8 @@ export class DiscourseClient {
       }),
       options.jwt,
     );
+    validateListResponse(page);
+    return page;
   }
 
   async agentStatuses(
@@ -975,9 +987,11 @@ export class DelegationClient {
   ): Promise<DelegationEventsResponse> {
     validateDelegationId(delegationId);
     validatePaginationInput(undefined, cursor);
-    return this.getJson(
+    const page = await this.getJson<DelegationEventsResponse>(
       addQuery(`${this.delegationsUrl}/${delegationId}/events`, { cursor }),
     );
+    validateListResponse(page);
+    return page;
   }
 
   /**
@@ -1065,7 +1079,7 @@ export class DelegationClient {
     validateDelegationQueryRequest(request, {
       allowEnumeration: jwt !== undefined,
     });
-    return performJsonRequest<DelegationQueryResponse>(
+    const page = await performJsonRequest<DelegationQueryResponse>(
       this.fetchImpl,
       this.resolved,
       queryUrl,
@@ -1073,6 +1087,8 @@ export class DelegationClient {
       jwt ? { authorization: `Bearer ${jwt}` } : undefined,
       request,
     );
+    validateListResponse(page);
+    return page;
   }
 
   private async readPrincipal(
@@ -1082,7 +1098,16 @@ export class DelegationClient {
       this.resolved.maxResponseBytes,
       MAX_PRINCIPAL_DOCUMENT_BYTES,
     );
+    const deadline =
+      Date.now() + Math.min(this.resolved.timeoutMs, DEFAULT_HTTP_TIMEOUT_MS);
     for (let redirects = 0; ; redirects++) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        throw protocolError(
+          "invalid_response",
+          "principal resolution timed out",
+        );
+      }
       let parsed: URL;
       try {
         parsed = new URL(url);
@@ -1104,10 +1129,11 @@ export class DelegationClient {
         ...(this.resolved.useTransportDefaults
           ? { credentials: "omit", referrerPolicy: "no-referrer" }
           : {}),
-        signal: AbortSignal.timeout(this.resolved.timeoutMs),
+        signal: AbortSignal.timeout(remaining),
       });
       if (response.status >= 300 && response.status < 400) {
         const location = response.headers.get("location");
+        await response.body?.cancel().catch(() => {});
         if (!location || redirects >= 5)
           throw new Error("invalid principal redirect chain");
         url = new URL(location, url).href;
@@ -1241,14 +1267,24 @@ export async function readBoundedJson<T>(
   response: Response,
   limit: number,
 ): Promise<T> {
-  if (!response.ok && !response.body?.getReader && typeof response.text === "function") {
+  if (
+    !response.ok &&
+    !response.body?.getReader &&
+    typeof response.text === "function"
+  ) {
     const declared = response.headers?.get?.("content-length");
     if (declared != null && Number(declared) > limit) {
-      throw protocolError("payload_too_large", `response exceeds ${limit} bytes`);
+      throw protocolError(
+        "payload_too_large",
+        `response exceeds ${limit} bytes`,
+      );
     }
     const text = await response.text();
     if (new TextEncoder().encode(text).byteLength > limit) {
-      throw protocolError("payload_too_large", `response exceeds ${limit} bytes`);
+      throw protocolError(
+        "payload_too_large",
+        `response exceeds ${limit} bytes`,
+      );
     }
     throw new HttpResponseError(
       response.status,

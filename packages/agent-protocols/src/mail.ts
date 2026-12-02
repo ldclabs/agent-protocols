@@ -1172,6 +1172,11 @@ export class MailRelayStore {
         "snapshot origin mismatch",
       );
       for (const m of s.mailboxes) {
+        requireMail(
+          Number.isSafeInteger(m.last_seq) && m.last_seq >= 0,
+          "invalid_request",
+          "invalid snapshot last_seq",
+        );
         const box: RelayMailbox = {
           current: clone(m.current),
           lastSeq: m.last_seq,
@@ -1180,7 +1185,21 @@ export class MailRelayStore {
           tombstones: new Map(),
           blockedSenders: new Set(m.blocked_senders),
         };
+        let prevSeq = 0;
         for (const record of [...m.packets].sort((a, b) => a.seq - b.seq)) {
+          requireMail(
+            Number.isSafeInteger(record.seq) &&
+              record.seq > prevSeq &&
+              record.seq <= box.lastSeq,
+            "invalid_request",
+            "snapshot packet seq must be strictly increasing within last_seq",
+          );
+          requireMail(
+            !box.packets.has(record.packet_id),
+            "invalid_request",
+            "duplicate snapshot packet_id",
+          );
+          prevSeq = record.seq;
           const size = mailCanonicalBytes(record.packet).length;
           box.packets.set(record.packet_id, { record: clone(record), size });
           box.bytes += size;

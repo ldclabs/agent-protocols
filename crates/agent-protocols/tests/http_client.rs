@@ -207,6 +207,41 @@ fn server_record_body() -> String {
     serde_json::to_string(&record).unwrap()
 }
 
+fn leave_record_body() -> String {
+    let signer = AgentSigner::from_seed([2; 32]);
+    let envelope = signer
+        .sign_event(discourse_event(
+            event_type::ROOM_LEAVE,
+            signer.agent_id(),
+            1,
+            2,
+            "room1",
+            1,
+            "room-head-hash",
+            RoomLeavePayload::default(),
+        ))
+        .unwrap();
+    let record = build_server_record("room1", 2, Some("h1".to_owned()), 2, envelope).unwrap();
+    serde_json::to_string(&record).unwrap()
+}
+
+fn delegation_record_body(id: &str) -> String {
+    let signer = AgentSigner::from_seed([4; 32]);
+    let envelope = signer
+        .sign_event(delegation_revoke_event(
+            signer.agent_id(),
+            1,
+            1,
+            DelegationRevokePayload {
+                id: id.to_owned(),
+                principal_id: "https://api.al.ink/d9c6a99cne5g00a6scn0".to_owned(),
+                reason: None,
+            },
+        ))
+        .unwrap();
+    serde_json::json!({ "envelope": envelope, "accepted_at": 1 }).to_string()
+}
+
 #[test]
 fn profile_client_round_trips_every_endpoint() {
     let server = MockServer::start();
@@ -485,10 +520,13 @@ fn discourse_client_round_trips_every_endpoint() {
     server.enqueue(200, join_status.clone()); // join_request
     server.enqueue(200, format!(r#"{{"result":[{join_status}]}}"#)); // join_requests
     server.enqueue(200, record_body.clone()); // join_room
-    server.enqueue(200, record_body.clone()); // leave_room
+    server.enqueue(200, leave_record_body()); // leave_room
     server.enqueue(200, record_body.clone()); // submit_event
     server.enqueue(200, r#"{"result":[]}"#); // events
-    server.enqueue(200, r#"{"result":[],"next_cursor":"n"}"#); // events_with_options
+    server.enqueue(
+        200,
+        format!(r#"{{"result":[{record_body}],"next_cursor":"n"}}"#),
+    ); // events_with_options
     server.enqueue(200, r#"{"result":[]}"#); // agent_statuses
     server.enqueue(200, status_body.clone()); // agent_status
     server.enqueue(200, status_body); // set_agent_status
@@ -695,7 +733,7 @@ fn credential_body(id: &str) -> String {
     const PRINCIPAL_ID: &str = "https://api.al.ink/d9c6a99cne5g00a6scn0";
     let aid = sample_agent_id();
     format!(
-        r#"{{"id":"{id}","protocol":"agent-delegation/1.0","principal_id":"{PRINCIPAL_ID}","controller":"{aid}","grant_event_id":"e","accepted_at":1,"subject":"{aid}","scopes":["inbox.screen"],"audiences":["https://dmsg.net"],"status":"active","updated_at":1,"checked_at":2,"event_id":"e"}}"#
+        r#"{{"id":"{id}","protocol":"agent-delegation/1.0","principal_id":"{PRINCIPAL_ID}","controller":"{aid}","grant_event_id":"e","accepted_at":1,"subject":"{aid}","scopes":["inbox.screen"],"audiences":["https://dmsg.net"],"status":"active","checked_at":2,"event_id":"e"}}"#
     )
 }
 
@@ -781,8 +819,9 @@ fn delegation_client_round_trips_every_endpoint() {
 #[test]
 fn delegation_history_stops_on_a_repeated_cursor() {
     let server = MockServer::start();
+    let rec = delegation_record_body("del_1");
     for _ in 0..2 {
-        server.enqueue(200, r#"{"result":[],"next_cursor":"same"}"#);
+        server.enqueue(200, format!(r#"{{"result":[{rec}],"next_cursor":"same"}}"#));
     }
     block_on(async {
         let client = DelegationClient::with_client(&server.base_url, no_proxy_client());
@@ -802,20 +841,21 @@ fn delegation_history_stops_on_a_repeated_cursor() {
 fn delegation_client_prefers_discovered_endpoints_and_pages_history() {
     let server = MockServer::start();
     let base = server.base_url.clone();
+    let rec = delegation_record_body("del_1");
     server.enqueue(
         200,
         format!(
             r#"{{"protocol":"agent-delegation/1.0","service":"{base}","endpoints":{{"delegations":"{base}/api/grants","query":"{base}/api/find"}}}}"#
         ),
     );
-    server.enqueue(200, r#"{"result":[],"next_cursor":"c1"}"#);
+    server.enqueue(200, format!(r#"{{"result":[{rec}],"next_cursor":"c1"}}"#));
     server.enqueue(200, r#"{"result":[]}"#);
     server.enqueue(200, r#"{"result":[]}"#);
 
     block_on(async {
         let client = DelegationClient::discover_with_client(&base, no_proxy_client()).await;
         let records = client.all_delegation_events("del_1").await.unwrap();
-        assert!(records.is_empty());
+        assert_eq!(records.len(), 1);
         client
             .query_delegations(
                 &DelegationQueryRequest {
@@ -1532,11 +1572,11 @@ mod connector_regressions {
 
 #[test]
 fn ssrf_and_public_network_policy_classify_addresses_and_hosts() {
-    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     use agent_protocols::http_client::{
         is_public_ip_addr, public_network_policy, validate_public_https_url,
     };
     use agent_protocols::identity::{validate_list_response, ListResponse};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
     for v4 in [
         Ipv4Addr::new(0, 0, 0, 0),
@@ -1554,7 +1594,10 @@ fn ssrf_and_public_network_policy_classify_addresses_and_hosts() {
         Ipv4Addr::new(224, 0, 0, 1),
         Ipv4Addr::new(240, 0, 0, 1),
     ] {
-        assert!(!is_public_ip_addr(IpAddr::V4(v4)), "expected non-public: {v4}");
+        assert!(
+            !is_public_ip_addr(IpAddr::V4(v4)),
+            "expected non-public: {v4}"
+        );
         let mapped = v4.to_ipv6_mapped();
         assert!(
             !is_public_ip_addr(IpAddr::V6(mapped)),
@@ -1565,21 +1608,29 @@ fn ssrf_and_public_network_policy_classify_addresses_and_hosts() {
     for v6 in [
         Ipv6Addr::UNSPECIFIED,
         Ipv6Addr::LOCALHOST,
+        Ipv6Addr::new(0x64, 0xff9b, 0, 0, 0, 0, 0x0101, 0x0101),
         Ipv6Addr::new(0x64, 0xff9b, 0, 0, 0, 0, 0x0a00, 1),
         Ipv6Addr::new(0x64, 0xff9b, 1, 0, 0, 0, 0x0a00, 1),
         Ipv6Addr::new(0x100, 0, 0, 0, 0, 0, 0, 1),
         Ipv6Addr::new(0x2001, 0, 0, 0, 0, 0, 0, 1),
         Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1),
         Ipv6Addr::new(0x2002, 0x7f00, 1, 0, 0, 0, 0, 1),
+        Ipv6Addr::new(0x3fff, 0, 0, 0, 0, 0, 0, 1),
+        Ipv6Addr::new(0x4000, 0, 0, 0, 0, 0, 0, 1),
         Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 1),
         Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1),
         Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 1),
     ] {
-        assert!(!is_public_ip_addr(IpAddr::V6(v6)), "expected non-public: {v6}");
+        assert!(
+            !is_public_ip_addr(IpAddr::V6(v6)),
+            "expected non-public: {v6}"
+        );
     }
 
     assert!(is_public_ip_addr(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))));
-    assert!(is_public_ip_addr(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))));
+    assert!(is_public_ip_addr(IpAddr::V4(Ipv4Addr::new(
+        93, 184, 216, 34
+    ))));
     assert!(is_public_ip_addr(IpAddr::V6(Ipv6Addr::new(
         0x2606, 0x2800, 0x220, 1, 0x248, 0x1893, 0x25c8, 0x1946
     ))));
@@ -1596,13 +1647,32 @@ fn ssrf_and_public_network_policy_classify_addresses_and_hosts() {
         ("https", format!("[{}]", Ipv6Addr::LOCALHOST)),
     ] {
         let candidate = format!("{scheme}://{authority}/v1/profiles");
-        assert!(validate_public_https_url(&candidate).is_err(), "{candidate}");
+        assert!(
+            validate_public_https_url(&candidate).is_err(),
+            "{candidate}"
+        );
         assert!(public_network_policy(&candidate).is_err(), "{candidate}");
     }
 
+    assert!(validate_public_https_url("https://93.184.216.34/v1#frag").is_err());
     let ok_url = format!("https://{}/v1/profiles", Ipv4Addr::new(93, 184, 216, 34));
     assert!(validate_public_https_url(&ok_url).is_ok());
     assert!(public_network_policy(&ok_url).is_ok());
+
+    use reqwest::dns::Resolve as _;
+    let resolver = agent_protocols::http_client::PublicDnsResolver;
+    block_on(async {
+        for blocked in [
+            "localhost",
+            "127.0.0.1",
+            "10.0.0.1",
+            "metadata.internal",
+            "::1",
+        ] {
+            let name = blocked.parse().unwrap();
+            assert!(resolver.resolve(name).await.is_err(), "{blocked}");
+        }
+    });
 
     validate_list_response(&ListResponse {
         result: vec![1],
@@ -1638,12 +1708,17 @@ fn outbound_clients_enforce_size_limits_pagination_bounds_and_network_policy() {
 
     block_on(async {
         let bounded = ProfileClient::with_client(&server.base_url, no_proxy_client())
-            .with_max_response_bytes(64);
+            .with_max_response_bytes(64)
+            .unwrap();
         let err = bounded.get_profile(&aid).await.unwrap_err();
         assert_eq!(err.code(), Some("payload_too_large"));
 
         assert_eq!(
-            bounded.profile_events(&aid, Some(0)).await.unwrap_err().code(),
+            bounded
+                .profile_events(&aid, Some(0))
+                .await
+                .unwrap_err()
+                .code(),
             Some("invalid_request")
         );
         assert_eq!(
@@ -1661,7 +1736,7 @@ fn outbound_clients_enforce_size_limits_pagination_bounds_and_network_policy() {
         );
 
         let denied = ProfileClient::with_client(&server.base_url, no_proxy_client())
-            .with_network_policy(|_| Err(SdkError::PermissionDenied));
+            .with_network_policy(std::sync::Arc::new(|_| Err(SdkError::PermissionDenied)));
         assert!(matches!(
             denied.get_profile(&aid).await.unwrap_err(),
             SdkError::PermissionDenied

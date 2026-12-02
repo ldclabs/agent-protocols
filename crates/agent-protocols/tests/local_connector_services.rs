@@ -1531,7 +1531,7 @@ fn delegation_pagination_and_controller_enumeration() {
         credential.checked_at = unix_ms();
         services.fixture(
             "/v1/delegations/query",
-            json!({"result":[],"next_cursor":"second"}),
+            json!({"result":[credential],"next_cursor":"second"}),
         );
         services.fixture(
             "/v1/delegations/query?cursor=second",

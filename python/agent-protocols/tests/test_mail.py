@@ -381,3 +381,13 @@ def test_relay_orders_snapshots_by_seq_and_enforces_tombstone_quota():
     assert [r['seq'] for r in restored.list(MAILBOX, TOKEN, now_ms=NOW)['result']] == [1, 2]
     assert [r['seq'] for r in restored.snapshot()['mailboxes'][0]['packets']] == [1, 2]
 
+    bad_high = copy.deepcopy(snap)
+    bad_high['mailboxes'][0]['packets'][0]['seq'] = 5
+    assert code_of(lambda: MailRelayStore.from_snapshot(bad_high)) == 'invalid_request'
+    bad_zero = copy.deepcopy(snap)
+    bad_zero['mailboxes'][0]['packets'][1]['seq'] = 0
+    assert code_of(lambda: MailRelayStore.from_snapshot(bad_zero)) == 'invalid_request'
+    bad_dup = copy.deepcopy(snap)
+    bad_dup['mailboxes'][0]['packets'][0]['seq'] = 1
+    assert code_of(lambda: MailRelayStore.from_snapshot(bad_dup)) == 'invalid_request'
+

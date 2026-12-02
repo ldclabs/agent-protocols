@@ -17,10 +17,10 @@ use crate::profile::{AgentProfile, ProfileCache, ProfileUpdatePayload};
 
 use super::inputs::{RoomSendMessageInput, RoomSubmitEventInput};
 use super::views::{
-    ActiveTurn, AgentProtocolsHost, HeldDraft, InboxItem, MailDelivery, MailDirection,
-    RoomMemberView, TimelineItem,
+    ActiveTurn, AgentProtocolsHost, HeldDraft, InboxItem, MailDelivery, MailDeliveryStatus,
+    MailDirection, RoomMemberView, TimelineItem,
 };
-use super::{INBOX_LIMIT, ROOM_HISTORY_LIMIT};
+use super::{INBOX_LIMIT, MAIL_HISTORY_LIMIT, MAIL_HISTORY_MAX_BYTES, ROOM_HISTORY_LIMIT};
 
 /// Local room state is keyed by `(host, room_id)`: ADP room IDs are only
 /// RECOMMENDED to be globally unique, and a connector can be configured with
@@ -334,6 +334,8 @@ impl ConnectorSnapshot {
         let pins = MailCardCache::from_snapshot(&json!({"version": 1, "pins": self.mail.pins}))?;
         let mut inbox = self.inbox;
         trim_inbox(&mut inbox);
+        let mut messages = self.mail.messages;
+        trim_mail_history(&mut messages);
         Ok(LocalConnectorState {
             hosts: self.hosts,
             rooms: self
@@ -375,8 +377,48 @@ impl ConnectorSnapshot {
                     .collect(),
                 pins,
                 blocked_senders: self.mail.blocked_senders,
-                messages: self.mail.messages,
+                messages,
             },
         })
+    }
+}
+
+fn stored_mail_bytes(stored: &StoredMailMessage) -> usize {
+    let parts: usize = stored
+        .message
+        .parts
+        .iter()
+        .map(|part| {
+            part.data.len() + part.media_type.len() + part.name.as_deref().map_or(0, str::len)
+        })
+        .sum();
+    let subject = stored.message.subject.as_deref().map_or(0, str::len);
+    let packet = stored
+        .packet
+        .as_ref()
+        .map_or(0, |p| p.event.payload.ciphertext.len());
+    parts.saturating_add(subject).saturating_add(packet)
+}
+
+fn is_queued_mail(stored: &StoredMailMessage) -> bool {
+    stored.direction == MailDirection::Sent
+        && stored
+            .delivery
+            .as_ref()
+            .is_some_and(|delivery| delivery.status == MailDeliveryStatus::Queued)
+}
+
+/// Evicts the oldest settled (non-queued) local mail messages once count or
+/// payload byte volume exceeds [`MAIL_HISTORY_LIMIT`] / [`MAIL_HISTORY_MAX_BYTES`].
+pub(crate) fn trim_mail_history(messages: &mut Vec<StoredMailMessage>) {
+    let mut total_bytes: usize = messages
+        .iter()
+        .fold(0usize, |acc, m| acc.saturating_add(stored_mail_bytes(m)));
+    while messages.len() > MAIL_HISTORY_LIMIT || total_bytes > MAIL_HISTORY_MAX_BYTES {
+        let Some(pos) = messages.iter().position(|m| !is_queued_mail(m)) else {
+            break;
+        };
+        let removed = messages.remove(pos);
+        total_bytes = total_bytes.saturating_sub(stored_mail_bytes(&removed));
     }
 }
